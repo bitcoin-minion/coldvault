@@ -7,12 +7,13 @@
  *   php tools/parity-check.php --quick    smaller corpus, skip the generator simulation
  *
  * WHY THIS EXISTS
- *   The keyword entropy floor is enforced by PHP on the server and previewed by a
- *   JavaScript twin in the browser, and `tools/kwcheck.php` is a third copy for auditing
- *   a keyword offline. If they disagree, one of two bad things happens: the meter refuses
- *   what the server would accept (merely annoying), or THE SERVER ACCEPTS WHAT THE METER
- *   REFUSED — a keyword weaker than the floor, which is the one thing the floor exists to
- *   prevent. That is not hypothetical. Two divergences have shipped:
+ *   2026-12-07: since in-browser encryption the keyword never reaches the server, so the
+ *   entropy floor is enforced by the JavaScript estimator in the browser, and
+ *   `tools/kwcheck.php` is the PHP copy for auditing a keyword offline. If they disagree,
+ *   the offline audit approves a keyword the app refuses, or - worse - passes as "safe" a
+ *   keyword the app would accept even though it is below the floor in kwcheck's view.
+ *   (Until 2026-12-07 there was a third copy, the server's own PHP estimator, which
+ *   ENFORCED the floor; the history below is from then.) Two divergences have shipped:
  *
  *     - a separator class where PCRE and JavaScript disagreed on U+FEFF and U+00A0, and
  *     - `strtolower()` versus `toLowerCase()`, which differ on 676 of 1,379 cased
@@ -96,8 +97,8 @@ function slice_head_plus_fn($src, $startMarker, $stopBefore, $fn, $what) {
     return substr($src, $i, $j - $i) . slice_function($src, $fn, $what);
 }
 
-// server PHP: the constants through the end of cv_entropy()
-$estApp = slice_head_plus_fn($appSrc, 'const CV_KW_BLOCK', "\nfunction cv_entropy(", 'cv_entropy', 'the app estimator');
+// 2026-12-07: the server-side PHP estimator is gone from index.php - the keyword never reaches the server,
+//   so the floor is enforced by the browser estimator below. kwcheck is now the only PHP copy.
 // the browser twin, out of its nowdoc
 $twin   = slice_between($appSrc, "<<<'CVJS'", "\nCVJS;", 'the browser twin');
 $twin   = substr($twin, strpos($twin, "\n") + 1);
@@ -183,8 +184,7 @@ register_shutdown_function(function () use ($tmp) {
 
 $corpus = build_corpus($QUICK);
 file_put_contents("$tmp/corpus.json", json_encode($corpus, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES));
-file_put_contents("$tmp/app.inc", "<?php\n".$estApp);
-file_put_contents("$tmp/kw.inc",  "<?php\n".$estKw);
+file_put_contents("$tmp/kw.inc",  "<?php\n".$estKw);   // 2026-12-07: app.inc removed (no server-side copy any more)
 file_put_contents("$tmp/twin.js", $twin);
 file_put_contents("$tmp/drv.php",
     "<?php require \$argv[1];\n".
@@ -202,7 +202,7 @@ $php = PHP_BINARY;
 printf("\n  Coldvault estimator parity check\n  %d candidates, floor %d bits, php %s\n\n", count($corpus), $FLOOR, PHP_VERSION);
 
 $scores = [];
-foreach ([['app','app.inc'],['kwcheck','kw.inc']] as $job) {
+foreach ([['kwcheck','kw.inc']] as $job) {   // 2026-12-07: the 'app' PHP copy no longer exists
     $out = "$tmp/{$job[0]}.json";
     exec(escapeshellarg($php).' '.escapeshellarg("$tmp/drv.php").' '.escapeshellarg("$tmp/{$job[1]}").' '.escapeshellarg($out).' 2>&1', $o, $rc);
     if ($rc !== 0 || !is_readable($out)) {
@@ -228,9 +228,10 @@ if ($node !== null) {
 } else { $jsUnchecked = true; }
 
 if (!empty($jsUnchecked)) {
-    print("\n  !! THE BROWSER TWIN WAS NOT CHECKED — node is not available here.\n"
-        . "     The PHP copies below are still compared, but the twin is the half that has\n"
-        . "     diverged before. Install node and re-run before trusting this result.\n");
+    // 2026-12-07: with only kwcheck left on the PHP side, an unchecked browser copy means NOTHING was compared.
+    print("\n  !! THE BROWSER ESTIMATOR WAS NOT CHECKED — node is not available here.\n"
+        . "     It is the copy the app actually enforces, and the only one kwcheck can be\n"
+        . "     compared with. Install node and re-run before trusting this result.\n");
 }
 
 /* ---- compare every pair ---- */
@@ -257,7 +258,7 @@ if (!$QUICK && is_readable($WORDS)) {
         $W = json_decode('['.$m[1].']', true);
         if (is_array($W) && count($W) > 100) {
             file_put_contents("$tmp/gen.php",
-                "<?php require __DIR__.'/app.inc';\n".
+                "<?php require __DIR__.'/kw.inc';\n".   // 2026-12-07: was app.inc; kwcheck agrees with the browser (checked above)
                 "\$W=json_decode(file_get_contents(__DIR__.'/words.json'),true);\n".
                 "\$sy=str_split('!@#\$%^&*?_+=');mt_srand(20260908);\n".
                 "\$min=9999;\$below=0;\$worst='';\$N=20000;\n".
@@ -281,8 +282,8 @@ if (!$QUICK && is_readable($WORDS)) {
 /* ---- verdict ---- */
 echo "\n";
 if (!empty($floorMismatch)) { print("  FAIL: the acceptance floor differs between copies.\n\n"); exit(1); }
-if ($dangerous > 0) { printf("  FAIL: %d floor-crossing disagreement(s), counted across every pair — so one\n        broken copy shows up in each pair it belongs to. The server may accept a\n        keyword the meter refused. Do not ship this.\n\n", $dangerous); exit(1); }
+if ($dangerous > 0) { printf("  FAIL: %d floor-crossing disagreement(s). kwcheck and the app's own browser check\n        disagree about whether a keyword clears the floor, so the offline audit would\n        approve what the app refuses, or the reverse. Do not ship this.\n\n", $dangerous); exit(1); }   // 2026-12-07: wording - the browser enforces now
 if ($problems > 0)  { printf("  FAIL: %d disagreement(s) across every pair. None crosses the floor, so it is\n        cosmetic today — but the copies have drifted and the next edit may not be\n        so lucky.\n\n", $problems); exit(1); }
-if (!empty($jsUnchecked)) { print("  INCOMPLETE: the PHP copies agree, but the browser twin was not checked.\n\n"); exit(1); }
+if (!empty($jsUnchecked)) { print("  INCOMPLETE: the browser estimator was not checked, so nothing was compared.\n\n"); exit(1); }   // 2026-12-07
 print("  PASS: every copy agrees on every candidate, and the generator clears its own floor.\n\n");
 exit(0);

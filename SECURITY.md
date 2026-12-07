@@ -20,12 +20,26 @@ itself is worse than one that says plainly where its limits are.
 
 ## The one thing to understand
 
-**The server decrypts.**
+**Your browser encrypts. The server never sees your keyword or your phrase** (since 2026-12-07).
 
-Your keyword travels to PHP over TLS. PHP derives the key, decrypts the phrase, and sends
-it back over an authenticated request. The keyword is never written to the database, never
-logged, and is discarded when the request ends — but for the duration of that request it
-exists in the server's memory in clear.
+The key is derived in your browser (PBKDF2 via WebCrypto, `public/cvcrypto.js`), and the
+phrase is encrypted and decrypted there. The server receives only ciphertext and a one-way
+**proof** of the keyword — an *authkey*, `HMAC-SHA256(derived key, "coldvault-auth-v1")` —
+which it checks against the keyslot's stored verifier, `HMAC(authkey, APP_KEY)`, before it
+releases the wrapped data key and the ciphertext. A wrong proof is counted exactly like a
+wrong keyword, so guessing stays online and rate-limited; a logged-in attacker cannot take
+the vault away to guess offline.
+
+Until 2026-12-07 the keyword travelled to PHP and the server decrypted. Installs carrying
+data from then use a one-time upgrade route that sees each keyword once — see
+[UPGRADING.md](UPGRADING.md). With that route switched off (the default), no request to the
+server can carry a keyword.
+
+**What this does not change: the server still sends the code your browser runs.** Anyone
+who can modify the files on the host, or impersonate the host while you use it, can serve
+JavaScript that captures your keyword as you type it. In-browser encryption defeats
+*passive* compromise — dumps, backups, recorded traffic, a host operator reading the
+database or the PHP process — not a host that is actively used against you.
 
 So:
 
@@ -37,17 +51,20 @@ So:
 | Database *write* access | Phrases stay sealed. Account takeover by transplanting credentials is blocked: APP_KEY blobs and backup-code hashes are bound to their row. |
 | `APP_KEY` leaked | **Yes, for phrases.** Accounts become impersonable; phrases stay sealed. |
 | Someone with your keyword | No. That is the key. |
-| An attacker who can edit `index.php` | **No.** Twenty lines capture every keyword typed after that. |
-| An attacker with root, or with the PHP process' memory | **No.** |
-| A malicious operator of the instance | **No.** |
-| Network attacker on the wire | Yes, via TLS. HTTPS is enforced server-side; a forwarded-protocol header is trusted only when `TRUST_FORWARDED_PROTO` is set for a proxy you run. |
+| Recorded traffic, decrypted later ("harvest now, decrypt later", e.g. by a future quantum computer breaking today's TLS key exchange) | **Yes for phrases and keywords** (since 2026-12-07): only ciphertext and keyword proofs travel. **No for the account layer**: sign-in codes, the authenticator secret shown when you enroll or re-pair, backup codes and the session cookie are protected by TLS alone. See residual risk 11. |
+| Someone reading the PHP process' memory, or the server's logs | **Yes** (since 2026-12-07): no keyword or phrase is ever there — except during the one-time upgrade route, while it is switched on. |
+| An attacker who can edit `index.php` or `cvcrypto.js` | **No.** Twenty lines of JavaScript capture every keyword typed after that. |
+| An attacker with root | **No.** Root can change the code the server sends. |
+| A malicious operator of the instance | **No**, for the same reason. |
+| Network attacker on the wire | Yes, via TLS. HTTPS is enforced server-side; a forwarded-protocol header is trusted only when `TRUST_FORWARDED_PROTO` is set for a proxy you run. Phrases and keywords stay protected even if TLS is broken later. |
 
 **Run your own instance.** Every design decision here assumes the operator and the owner
 are the same person. Using someone else's Coldvault means trusting them with your coins as
 completely as if you had emailed them the words.
 
-If you need a design where the server genuinely cannot read your phrase, you need
-client-side decryption or an air-gapped machine. Coldvault does not claim to be that.
+If you need protection from a host that is actively malicious, you need an air-gapped
+machine or a verified, locally installed client. A web app — even one that encrypts in the
+browser, as this one now does — runs whatever code the server sends on each page load.
 
 ---
 
@@ -253,14 +270,18 @@ otherwise resurrect the data.
 
 Ranked by how much they should worry you.
 
-1. **Server-side decryption.** The whole of the section at the top. This is the ceiling on
-   everything else, and it is not fixable within a web application that decrypts on the
-   server. An offline or air-gapped edition is the genuine answer.
+1. **You trust the code the server sends.** The whole of the section at the top. Since
+   2026-12-07 the server never receives your keyword or your phrase, but the JavaScript that
+   handles them comes from the server on every page load, so a host that is compromised *and
+   used against you* can capture a keyword as it is typed. This is the ceiling on everything
+   else, and no web application can remove it. An offline or air-gapped edition is the genuine
+   answer. (Until 2026-12-07 the ceiling was lower still: the server decrypted, so even a
+   passive look at its memory exposed the phrase.)
 
 2. **The phrase is in browser memory once revealed.** After you unlock, the words live in
-   JavaScript variables and in input values until the 60-second auto-lock wipes them. If
-   developer tools were open, the fetch response is visible in the network tab. A malicious
-   browser extension with page access can read them. Unlock on a machine you trust.
+   JavaScript variables and in input values until the 60-second auto-lock wipes them. The
+   network tab shows only ciphertext now, but a malicious browser extension with page access
+   can read the page itself. Unlock on a machine you trust.
 
 3. **Losing `APP_KEY` locks everyone out permanently.** Covered above. It is a real
    operational risk, and the most likely way to lose access to a working instance. Back the
@@ -296,14 +317,17 @@ Ranked by how much they should worry you.
    an abandoned sign-up costs the instance nothing — which matters precisely because the cap is
    shared.
 
-7. **A guest cannot rotate their own keyword.** The keyword-change path runs through the
-   owner-only save function. Workaround: the owner removes and re-invites them — which
-   rotates the data key and therefore invalidates every other keyslot too.
+7. **A guest's keyword change does not retire their old keyword against old copies.** A
+   guest can change their own keyword, but only their keyslot is re-wrapped; the data key
+   stays, because changing it would lock out everyone else. So someone holding an older copy
+   of the database *and* the guest's old keyword can still read the vault. Retiring it
+   completely means the owner removes access — which rotates the data key — and re-invites.
+   (An owner who is the vault's only holder gets a full rotation from Edit.)
 
-8. **Clash-checking cost grows with vault count.** When a keyword is *set*, the app derives
-   once per existing vault to warn you that the same keyword already opens another one.
-   Fine for a handful of vaults; noticeably slow at hundreds. Plain unlocking never pays
-   this.
+8. **The duplicate-keyword check is bounded.** When a keyword is *set*, your browser derives
+   once per other vault you hold (up to 4; with more, the check is skipped) to warn you that
+   the same keyword already opens another one. It only sees keyslots that have been enrolled.
+   Plain unlocking never pays this.
 
 9. **Duplicate keywords are allowed, only flagged.** Two of your vaults may share a
     keyword; you get a note saying so. It was previously a hard refusal, which was worse —
@@ -312,6 +336,26 @@ Ranked by how much they should worry you.
 10. **No third-party audit.** Nobody outside this project has reviewed the cryptography or
     the authorization model. The code is small and deliberately readable. Read it before
     you trust it with anything that matters.
+
+11. **The account layer still relies on today's TLS.** (2026-12-07) Phrases and keywords no
+    longer cross the network, but sign-in codes, the authenticator secret shown when you
+    enroll or re-pair, backup codes and the session cookie do, protected only by TLS. A
+    recording of that traffic, decrypted years from now (for example by a quantum computer
+    breaking today's X25519 key exchange), would let someone sign in as you: see vault
+    names, delete vaults, and guess keywords online at the metered rate — but still not read
+    a phrase. To close it, serve the app with a **post-quantum TLS key exchange**
+    (`X25519MLKEM768`: OpenSSL 3.5 or later in your web server, or a front end with its own TLS
+    stack, such as Caddy), then **re-pair your authenticator and regenerate your backup
+    codes** so that anything recorded before the switch is worthless. Your browser's
+    developer tools (Security tab) show which key exchange a connection used.
+
+12. **The keyword floor is enforced only in the browser.** (2026-12-07) The server never
+    sees the keyword, so it cannot measure it. An honest browser refuses a keyword below the
+    floor; a modified client could set a weak keyword on its own keyslot. On a vault of your
+    own that only hurts you, but on a **shared** vault it weakens the vault for everyone
+    who holds a keyslot, since a shared vault is only as strong as its weakest keyword. The
+    server does enforce the exact size of every ciphertext and the full PBKDF2 iteration
+    count, so a client cannot quietly cheapen the key derivation.
 
 ---
 

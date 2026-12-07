@@ -10,7 +10,7 @@ several keywords opening one ciphertext, each revocable — without ever handing
 in plain text.
 
 Plain PHP. No framework, no build step, no package manager, no third-party service —
-six PHP files, a stylesheet and two scripts.
+six PHP files, a stylesheet and three scripts (one of them the in-browser crypto).
 
 ```
 PHP 8.1+   ·   Apache 2.4   ·   MySQL 8 / MariaDB 10.4+   ·   MIT
@@ -49,22 +49,29 @@ PHP 8.1+   ·   Apache 2.4   ·   MySQL 8 / MariaDB 10.4+   ·   MIT
 **This stores your recovery phrase on a server.** That is a real trade, and the honest
 version of it is:
 
-- **The server decrypts.** Your keyword travels to PHP, which derives the key and
-  decrypts the phrase. Anyone who can edit the code, read process memory, or tamper with
-  the running host can capture your keyword and your phrase. Encryption at rest protects
-  you against a **stolen database or a stolen backup** — not against a compromised
-  server.
+- **Your browser encrypts; the server only stores ciphertext.** Since 2026-12-07 your
+  keyword and your phrase never leave the browser: the key is derived there, the phrase is
+  encrypted and decrypted there, and the server receives only ciphertext and a one-way
+  *proof* of the keyword. A stolen database, a stolen backup, or a recording of your traffic
+  — even one decrypted years from now, for example by a quantum computer — reveals no
+  keyword and no phrase.
+- **But the server still sends the code your browser runs.** Anyone who can edit the code
+  on the host, or impersonate it while you use it, can serve JavaScript that captures your
+  keyword as you type it. In-browser encryption protects you against *passive* compromise
+  (dumps, backups, recorded traffic, someone reading the database) — not against a server
+  that is actively used against you.
 - **So: run it yourself, on a host you control.** Every design decision here assumes the
   operator and the owner are the same person. Trusting somebody else's instance means
   trusting them with your coins.
 - **It is not a replacement for metal or paper.** It is a second copy that survives a
   house fire. Nothing more.
 - **It has had no third-party audit.** The code is small and readable on purpose. Read
-  it before you trust it — the whole application is six PHP files.
+  it before you trust it — the whole application is six PHP files and one small
+  JavaScript crypto module (`public/cvcrypto.js`).
 
-If you want a design where the server genuinely cannot read your phrase, you want
-client-side decryption or an air-gapped machine — not this, and not any other web app
-that decrypts server-side while claiming otherwise.
+This is client-side encryption, with the limit every web app has: each time you load the
+page you trust the server to send honest code. If you need protection from an actively
+malicious host, you want an air-gapped machine or a verified, locally installed client.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and the known residual risks.
 
@@ -76,10 +83,12 @@ See [SECURITY.md](SECURITY.md) for the full threat model and the known residual 
 - Stores a 12, 15, 18, 20, 21, 24 or 33-word phrase — BIP39 lengths and the 20/33-word
   Shamir-style shares from SLIP-39 — plus an optional PIN and passphrase.
 - Paste a phrase into the first slot and the grid detects its length and resizes.
-- AES-256-GCM, key derived with PBKDF2-HMAC-SHA256 at 450,000 iterations.
-- The phrase is delivered to the browser over an authenticated fetch and written into the
-  page by script. It is never present in the HTML document, so it cannot end up in a
-  history entry, a resubmitted POST, or a crash-restore.
+- AES-256-GCM, key derived with PBKDF2-HMAC-SHA256 at 450,000 iterations — **in your
+  browser**. The keyword and the phrase never leave it; the server stores ciphertext only.
+- The ciphertext is delivered to the browser over an authenticated fetch, decrypted there,
+  and written into the page by script. The phrase is never present in the HTML document or
+  in any server response, so it cannot end up in a history entry, a resubmitted POST, or a
+  crash-restore.
 - Auto-locks after 60 seconds. The grid is wiped, not merely hidden.
 
 **Keywords**
@@ -89,7 +98,8 @@ See [SECURITY.md](SECURITY.md) for the full threat model and the known residual 
 - The estimator counts **distinct** word tokens and caps the character-set branch at
   twice the distinct character count, so repetition cannot inflate a score —
   `aaa-aaa-aaa-aaa-aaa-aaa` measures 11 bits, not 66.
-- Checked in the browser first, so a rejection never costs you the words you just typed.
+- Checked in the browser — which is also where it is enforced, because the server never
+  sees the keyword. See [SECURITY.md](SECURITY.md) for what that means on a shared vault.
 - A **Generate** button offers a random 7-word passphrase from the BIP39 list.
 - `tools/kwcheck.php` audits a keyword offline, on a machine that never touches this app.
 
@@ -166,7 +176,8 @@ See [SECURITY.md](SECURITY.md) for the full threat model and the known residual 
 
 ## How the encryption works
 
-Two formats exist, both readable. New vaults use format 2.
+Two formats exist. New vaults use format 2. Format 1 comes from older versions and is
+converted to format 2 by the one-time upgrade described in [UPGRADING.md](UPGRADING.md).
 
 **Format 1 — one keyword, one vault.** `PBKDF2(keyword, salt, iterations)` produces the
 AES-256-GCM key directly.
@@ -195,9 +206,20 @@ Under format 2 the vault row's `iterations` column is `0` — a deliberate poiso
 The key-derivation helper refuses `iterations < 1`, so a mislabelled row fails closed
 instead of deriving a key from nothing.
 
+**Where it happens, and what the server checks.** All of the above runs **in your
+browser** (WebCrypto, `public/cvcrypto.js`). To open a vault the browser asks for the
+keyslot's salt, derives the wrap key, and sends only
+`authkey = HMAC-SHA256(wrap key, "coldvault-auth-v1")` — a one-way proof that never
+reveals the wrap key. The server compares `HMAC(authkey, APP_KEY)` with the keyslot's
+stored verifier and only then hands back the wrapped data key and the ciphertext, which
+the browser unwraps and decrypts. A wrong proof counts as a wrong keyword, so guessing
+stays online and rate-limited. Saving, changing a keyword, inviting, joining and removing
+access work the same way: the browser builds the new ciphertext and keyslots, checks them,
+and the server stores exactly those bytes, reads them back inside the transaction, and
+refuses any request whose shape is wrong. Neither the keyword nor the phrase is ever sent.
+
 **More than one vault?** Unlocking asks you to pick the vault *first*, then its keyword.
-That means one key derivation regardless of how many vaults you own, and the keyword never
-has to survive into a second request.
+That means one key derivation — in your browser — regardless of how many vaults you own.
 
 ---
 
@@ -219,11 +241,12 @@ Why `gd` and `mbstring` are hard requirements rather than nice-to-haves:
   fallback drew each glyph as a grid of rectangles at the glyph's own bitmap coordinates, so it was
   reconstructible straight from the markup — a bitmap emitted as vector markup always is. It was
   removed rather than kept, because no CAPTCHA is safer than one that only looks like a CAPTCHA.
-- **`mbstring`** folds letter case in the keyword strength gate. PHP's byte-based `strtolower()`
-  folds only ASCII where the browser's `toLowerCase()` folds all of Unicode, and the two disagree
-  on 676 of 1,379 cased characters. That made the server score a mixed-case non-ASCII keyword
-  *higher* than the meter shown to the user — 81 bits against 40 — so the server accepted keywords
-  its own meter had refused. A silent fallback would restore that, so there is none.
+- **`mbstring`** is needed by `tools/kwcheck.php` and `tools/parity-check.php`, and the app checks
+  for it at start-up. Until 2026-12-07 it also folded letter case in the server's half of the
+  keyword strength gate — PHP's byte-based `strtolower()` folds only ASCII where the browser's
+  `toLowerCase()` folds all of Unicode, and the two disagree on 676 of 1,379 cased characters.
+  The gate now runs only in the browser, but the offline copy in `kwcheck.php` must still agree
+  with it, so the requirement stays.
 
 ---
 
@@ -330,12 +353,12 @@ Behavioural tunables are constants at the top of `public/config.php` and
 | `VAULT_ITER` | `450000` | PBKDF2 iterations for new and re-saved vaults. Existing vaults keep their own count, so raising this is always safe. |
 | `MIN_KEYSLOT_BITS` | `65` | Entropy floor for any keyword that opens a vault. |
 | `INVITE_TTL_HOURS` | `72` | Invite lifetime. It is a full key to the vault while it lives; expired unredeemed invites are purged from the database, not just hidden. |
-| `INVITE_MAX_FAILS` | `10` | Wrong attempts before an invite burns out. |
+| `INVITE_MAX_FAILS` | `10` | Kept for invites made before 2026-12-07, which counted wrong keywords at redeem. Invites made since are found by the code itself, so a wrong code matches no invite; code guessing is metered by the per-account operations budget instead. |
 | `SEED_LENGTHS` | `12,15,18,20,21,24,33` | Accepted phrase lengths. |
 | `AUTH_IDLE` | `900` | Session idle timeout, in seconds. |
 | `AUTH_CAPTCHA_AFTER` | `3` | Failed sign-ins before the human check is demanded. |
 | `REG_MAX_PER_HOUR` | `5` | Sign-ups per hour, **site-wide** — there is no per-address counter, because no address is recorded. |
-| `VAULT_AUTO_UPGRADE` | `true` | Migrate format-1 vaults to the envelope scheme on next unlock, inside a transaction that rolls back on any failure. |
+| `LEGACY_UPGRADE_ROUTE` | `false` | One-time transition for instances carrying vaults forward from before 2026-12-07: lets each old keyslot be enrolled (and a format-1 vault upgraded) the first time it is opened. Leave it off on a fresh install; see [UPGRADING.md](UPGRADING.md). |
 
 ---
 

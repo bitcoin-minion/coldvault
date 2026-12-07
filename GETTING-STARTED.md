@@ -70,10 +70,12 @@ replacement for the metal plate or the paper in your safe.
 
 An honest answer, because the wrong choice here costs real money.
 
-**Self-hosting means you are the security team.** The server decrypts your phrase in order
-to show it to you, so anyone who can get into that server can capture your keyword and
-your phrase. Encryption at rest protects you from a **stolen database or stolen backup** —
-not from a machine somebody has broken into.
+**Self-hosting means you are the security team.** Your phrase is encrypted and decrypted in
+your browser, and the server never receives your keyword — but the server sends the page
+code every time you open it, so anyone who breaks into that server can change that code to
+capture your keyword as you type it. Coldvault protects you from a **stolen database, a
+stolen backup or recorded traffic** — not from a machine somebody has broken into and is
+actively using against you.
 
 That is fine when the machine is yours and you keep it patched. It is not fine if you were
 planning to install this and never think about it again.

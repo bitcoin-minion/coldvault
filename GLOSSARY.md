@@ -24,7 +24,8 @@ confusion.
 The password you choose for one vault. It is what actually encrypts your recovery phrase.
 It is **never stored anywhere** — not on the server, not in the database, not in any file.
 That is why a stolen database is useless to a thief, and it is also why **forgetting it
-means that vault can never be opened again, by anyone.** Each vault has its own.
+means that vault can never be opened again, by anyone.** Each vault has its own. Since
+2026-12-07 it is not even *sent* anywhere: it is used only inside your browser.
 
 **`APP_KEY`**
 A single random value for the whole installation, generated once during setup and kept in
@@ -53,9 +54,22 @@ authorised person's keyword unlocks a wrapped copy of this same data key. That i
 is what allows several different keywords to open one encrypted phrase, and what lets a
 keyword be changed without re-encrypting anything.
 
+**Authkey** (keyword proof)
+What your browser sends instead of your keyword (since 2026-12-07). The browser turns the
+keyword into a key, then sends a one-way fingerprint of that key — enough for the server to
+check that you typed the right keyword, but useless for recovering the keyword or the key.
+A wrong authkey counts as a wrong keyword.
+
+**Verifier**
+What the server keeps for each keyslot so it can check an authkey: a further one-way
+fingerprint of it, made with `APP_KEY`. A keyslot created by an older version has no
+verifier until its holder opens it once through the one-time upgrade — see `UPGRADING.md`.
+
 **Invite**
 A one-time code the vault's owner creates to give somebody else access. Valid for 72 hours
-by default. Only a hash of it is stored, so a database leak yields no usable invite.
+by default. The code is made in the owner's browser and never sent to the server; only a
+fingerprint of it is stored, so neither a database leak nor a recording yields a usable
+invite.
 
 **Owner / guest**
 The owner is whoever created the vault. Guests are people holding a keyslot: they can
@@ -316,7 +330,11 @@ Only their hashes are stored, so they cannot be re-displayed.
 **HTTPS / TLS / SSL**
 The encrypted connection — the padlock in the address bar. **TLS** is the modern protocol;
 **SSL** is its obsolete predecessor, and the names are used interchangeably in practice.
-Coldvault refuses to run without it because your keyword travels over that connection.
+Coldvault refuses to run without it: your keyword and phrase no longer travel over it, but
+your sign-in, your authenticator setup and your session still do. A **post-quantum** key
+exchange (shown as `X25519MLKEM768` in the browser's developer tools) also protects that
+traffic against recordings decrypted by a future quantum computer; it needs OpenSSL 3.5 or
+later on the server, or a front end such as Caddy.
 
 **Certificate**
 The file that lets a browser verify a site and set up encryption. Free from Let's Encrypt

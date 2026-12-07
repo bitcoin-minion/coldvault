@@ -6,6 +6,95 @@ There are no release tags yet, so each entry describes the state of `main` on th
 
 ---
 
+## 2026-12-07 - in-browser encryption: the keyword and the phrase never reach the server
+
+**Database change and a new setting - read [UPGRADING.md](UPGRADING.md) before deploying.**
+
+### Why
+
+Until now the keyword travelled to PHP over TLS and the server decrypted. That made every
+request that opened, saved or shared a vault a recording worth keeping: TLS today uses an
+elliptic-curve key exchange (X25519) that a large enough quantum computer is expected to
+break, so traffic captured now could be decrypted later - "harvest now, decrypt later". For a
+recovery phrase, which stays valuable for years, that is the threat that matters. Encryption
+at rest was already quantum-resistant (AES-256-GCM, PBKDF2-HMAC-SHA256); the gap was in
+transit.
+
+### What changed
+
+- **All cryptography moved into the browser** (`public/cvcrypto.js`, WebCrypto). The key is
+  derived there, the phrase is encrypted and decrypted there, and the server only ever
+  receives ciphertext and a one-way **keyword proof**:
+  `authkey = HMAC-SHA256(wrap key, "coldvault-auth-v1")`. A recording of the traffic now holds
+  nothing a copy of the database does not already hold.
+- **The server checks the proof, not the keyword.** Each keyslot stores
+  `HMAC(authkey, APP_KEY)` in a new column, `vault_keyslot.auth_verifier`. The wrapped data
+  key and the ciphertext are released only on a match; a miss counts as a wrong keyword, so
+  guessing stays online and rate-limited.
+- **Every flow works this way**: unlock, save, change keyword (including the full key rotation
+  for a sole holder), create, invite (the code is generated in the owner's browser and never
+  sent; only a fingerprint of it is stored), join, a guest changing their own keyword,
+  removing access (the browser rotates the data key) and transferring ownership.
+- **The server proves what it stores.** It cannot re-open a vault any more, so the browser
+  self-checks the exact bytes it sends, and the server reads both rows back inside the
+  transaction and compares them byte for byte before committing. It also enforces the exact
+  ciphertext size and the full PBKDF2 iteration count, and locks the keyslot count so a key
+  rotation can never be applied to a shared vault (which would lock the other holders out).
+- **Keyword forms work only with JavaScript.** Their submit buttons are rendered disabled and
+  enabled by the page script, so a browser without JavaScript cannot post a keyword anywhere.
+- **The old keyword-carrying routes are gone**, along with the server-side PHP copy of the
+  keyword strength estimator. `tools/parity-check.php` now compares `tools/kwcheck.php` with
+  the browser estimator, which is the one the app enforces.
+- **`VAULT_AUTO_UPGRADE` is replaced by `LEGACY_UPGRADE_ROUTE`** (off by default): a one-time
+  transition for instances carrying vaults forward. It enrolls old keyslots and upgrades
+  format-1 vaults the first time each is opened, never returns the phrase, and
+  `tools/upgrade-status.php` says when it can be switched off.
+
+### What it does not change
+
+- **The server still sends the code your browser runs.** A host that is compromised and used
+  against you can capture a keyword as it is typed. In-browser encryption defeats *passive*
+  compromise - dumps, backups, recorded traffic - not an active one. See SECURITY.md,
+  residual risk 1.
+- **The account layer still relies on TLS**: sign-in codes, the authenticator secret shown at
+  enrollment, backup codes and the session cookie. A recording decrypted later would let
+  someone sign in - not read a phrase. Serve the app with a post-quantum key exchange
+  (`X25519MLKEM768`) if you can, then re-pair your authenticator. SECURITY.md, risk 11.
+
+### New trade-offs, stated plainly
+
+- **The keyword floor is enforced only in the browser**, because the server never sees the
+  keyword. A modified client could set a weak keyword on its own keyslot, which on a shared
+  vault weakens it for everyone. SECURITY.md, risk 12.
+- **The duplicate-keyword warning** now compares proofs, so it only sees enrolled keyslots, and
+  still checks at most four other vaults. Each proof it compares is a keyword test that is not
+  counted as a wrong keyword, so the server enforces that bound itself and compares one proof
+  per vault, whatever the browser sends.
+- **A full key rotation cancels the vault's pending invites** (they carry the old key), and says
+  so. A re-wrap on a shared vault keeps the same key, so its invites keep working.
+- **One operation, one charge.** Each browser flow is two requests (open, then save; look up an
+  invite, then join); the per-account operations budget now charges each flow once. The open
+  step costs nothing there but a wrong keyword on it is still counted; the invite lookup is
+  what is charged, because a wrong invite code is not a counted failure.
+- **Invites created before this release cannot be redeemed after it** - see UPGRADING.md.
+
+### Tested
+
+A PHP/JavaScript cross-test (138 checks: keyslots and payloads made by each side opened by the
+other, plus tampering, wrong keywords, layer confusion, Unicode and every size and iteration
+bound) and an end-to-end suite over HTTPS with real authenticator codes (143 checks across every
+flow, including concurrent requests), plus 29 checks for the fixes from the final review (the
+collision bound and one-proof-per-vault rule, invites cancelled by a rotation, one charge per
+operation, and the browser sending every collision proof rather than only the last). Every safety check was also removed on purpose to confirm
+the suite catches it: dropping the keyslot-count lock let a rotation break a shared vault;
+corrupting a write with the read-back removed left a vault unopenable (with the read-back in
+place the write is refused and nothing changes); a rekey race from two sessions double-applied
+without the verifier guard; the previous release's old routes leaked the phrase. A rollback to
+the previous release followed by coming forward again was rehearsed, which is where the
+"clear the verifiers" step in UPGRADING.md comes from.
+
+---
+
 ## 2026-09-08 - the ciphertext no longer leaks its shape
 
 ### Fixed - payload length was visible in the database

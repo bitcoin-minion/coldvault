@@ -4,6 +4,9 @@
 // 2026-09-01: Coldvault page — encrypt/decrypt seed vaults in PHP; the database stores ciphertext only (created).
 // 2026-09-01: unified DB wording to "database" (UI copy + comments); help sections start collapsed.
 require __DIR__ . '/config.php';   // headers, HTTPS enforcement, $con, VAULT_ITER
+// 2026-12-07 (pre-push review): a config.php kept from an older release has no LEGACY_UPGRADE_ROUTE;
+//   treat that as OFF rather than letting PHP 8 stop on an undefined constant.
+if (!defined('LEGACY_UPGRADE_ROUTE')) define('LEGACY_UPGRADE_ROUTE', false);
 require __DIR__ . '/crypto.php';
 require __DIR__ . '/auth.php';     // 2026-09-01: TOTP gate (replaces HTTP Basic auth)
 
@@ -11,7 +14,7 @@ require __DIR__ . '/auth.php';     // 2026-09-01: TOTP gate (replaces HTTP Basic
 //   Defined HERE rather than in config.php on purpose: most updates replace index.php and
 //   nothing else, so a constant living in config.php would keep reporting the old version
 //   after an update. Bump this whenever a release changes this file.
-define('CV_VERSION', '2026-09-08');
+define('CV_VERSION', '2026-12-07');   // 2026-12-07: in-browser encryption release
 
 // 2026-09-06: opaque references for anything identified by an AUTO_INCREMENT row id.
 //   Vault, keyslot, invite and user ids are sequential, so putting one into a form told
@@ -72,11 +75,12 @@ function h($s){ return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 // Every vault this user can open: their own format-1 vaults, plus any vault they
 // hold a keyslot on. Their own keyslot is joined in, so unlock derives exactly once
 // per vault instead of scanning every slot (~0.8s per derivation at 450k).
+// 2026-12-07 (PQ 3a): also returns the caller's k_ver (auth_verifier; NULL = not enrolled yet).
 function vault_rows_for($con, $uid) {
     $st = mysqli_prepare($con,
         "SELECT v.id, v.format, v.user_id AS owner_id, v.name_enc, v.iterations, v.salt, v.nonce, v.tag, v.ciphertext,
                 k.iterations AS k_iter, k.salt AS k_salt, k.nonce AS k_nonce,
-                k.tag AS k_tag, k.wrapped_dek AS k_ct
+                k.tag AS k_tag, k.wrapped_dek AS k_ct, k.auth_verifier AS k_ver
          FROM vault v
          LEFT JOIN vault_keyslot k ON k.vault_id = v.id AND k.user_id = ?
          WHERE (v.format = 1 AND v.user_id = ?) OR k.id IS NOT NULL
@@ -128,6 +132,25 @@ function vault_list_for($con, $uid) {
     return $out;
 }
 
+
+/* 2026-12-07 (PQ 3a): keyword proof without the keyword.
+   The browser derives the KEK itself and sends authkey = HMAC(KEK, label) (v_authkey / cvcrypto.js).
+   The database keeps only HMAC(authkey, APP_KEY), so a dump yields nothing it did not already
+   yield (the wrapped keyslot is already an offline target at the same PBKDF2 cost), and a row
+   edited without APP_KEY cannot forge a verifier. */
+function cv_verifier($authkey) {
+    return (is_string($authkey) && strlen($authkey) === 32) ? hash_hmac('sha256', $authkey, APP_KEY, true) : false;
+}
+
+/* ===== 2026-12-07: the one-time TRANSITION route - only for installs that carry data forward =====
+   Vaults created before in-browser encryption have keyslots without a verifier, and possibly
+   format-1 vaults. The browser cannot prove a keyword to a keyslot that has no verifier, and it
+   cannot open format 1 at all, so those need the server to see the keyword ONCE. With
+   LEGACY_UPGRADE_ROUTE on (config.php - OFF by default, so a fresh install never accepts a keyword),
+   the `unlock_upgrade` action enrolls such a keyslot, or upgrades a format-1 vault to format 2 and
+   enrolls it, and returns ONLY ok/error - never the phrase. The browser then opens the vault the
+   normal keyword-free way. Run tools/upgrade-status.php; when it reports nothing left, turn the
+   setting off and these three functions are never called again. */
 // Try one keyword against one vault row.
 // Returns [plaintext, dek] on success (dek is null for format 1), or false.
 function vault_try_open($row, $kw) {
@@ -142,39 +165,6 @@ function vault_try_open($row, $kw) {
     $pt = v_decrypt(['iter'=>$row['iterations'],'salt'=>$row['salt'],'nonce'=>$row['nonce'],
                      'tag'=>$row['tag'],'ct'=>$row['ciphertext']], $kw);
     return ($pt === false) ? false : [$pt, null];
-}
-
-// 2026-09-03: "12, 15, 18, 20, 21, 24 or 33" - for error messages.
-function seed_lengths_text() {
-    $l = SEED_LENGTHS; $last = array_pop($l);
-    return implode(', ', $l) . ' or ' . $last;
-}
-
-// Normalise a submitted phrase: trailing blanks are dropped, so a 12-word phrase can be
-// typed into the full grid without the empty slots below it counting as missing words.
-function seed_normalise($raw) {
-    $w = array_map('trim', array_map('strval', (array)$raw));
-    while (count($w) && end($w) === '') array_pop($w);
-    return $w;
-}
-
-// 2026-09-03: two vaults must never share a keyword. Unlock stops at the FIRST vault
-//   the keyword opens, so a second one becomes permanently unreachable through the app -
-//   silently, with no error and no hint that it exists. Worse, an "Edit" afterwards
-//   would quietly modify the wrong vault. Returns the colliding vault id, or 0.
-//   Costs one key derivation per vault the user can open, which is why it is only
-//   called when a keyword is being SET, never on a plain unlock.
-function vault_keyword_collision($con, $uid, $kw, $exceptVaultId = 0) {
-    if ($kw === '') return 0;
-    $rows = vault_rows_for($con, $uid);
-    // 2026-09-07 (security review): this derives once per vault (~1s each). It is only an advisory
-    //   note, so above COLLISION_CHECK_MAX vaults skip it rather than pay unbounded PBKDF2 per call.
-    if (count($rows) > COLLISION_CHECK_MAX) return 0;
-    foreach ($rows as $row) {
-        if ((int)$row['id'] === (int)$exceptVaultId) continue;
-        if (vault_try_open($row, $kw) !== false) return (int)$row['id'];
-    }
-    return 0;
 }
 
 // Migrate one format-1 vault to the envelope scheme. Everything is verified BEFORE
@@ -218,6 +208,30 @@ function vault_upgrade_v2($con, $vid, $uid, $kw, $payload) {
     if ($ok) mysqli_commit($con); else mysqli_rollback($con);
     return $ok;
 }
+
+/* 2026-12-07 (PQ 3a): enrollment - the ONE time a keyword still reaches the server for a keyslot.
+   Call only right after vault_try_open($row, $kw) succeeded. Writes only if the slot is still
+   exactly the one that was read (salt + wrapped key bound in the WHERE) and is still unenrolled, so
+   a concurrent re-wrap can never be paired with a verifier from the old keyword. One extra
+   derivation, once per keyslot for its whole life. Never fatal: false just means "enroll next time". */
+function vault_enroll_verifier($con, $row, $uid, $kw) {
+    if ((int)$row['format'] !== 2 || $row['k_ct'] === null || $row['k_ver'] !== null) return false;
+    $kek = v_derive($kw, $row['k_salt'], (int)$row['k_iter']);
+    $ver = ($kek === false) ? false : cv_verifier(v_authkey($kek));
+    if ($ver === false) return false;
+    $vid = (int)$row['id'];
+    $u = mysqli_prepare($con, "UPDATE vault_keyslot SET auth_verifier=?
+                               WHERE vault_id=? AND user_id=? AND auth_verifier IS NULL AND salt=? AND wrapped_dek=?");
+    if (!$u) return false;
+    mysqli_stmt_bind_param($u, 'siiss', $ver, $vid, $uid, $row['k_salt'], $row['k_ct']);
+    return mysqli_stmt_execute($u) && mysqli_stmt_affected_rows($u) === 1;
+}
+
+
+
+
+
+
 
 // Who owns this vault? Ownership gates editing, inviting, removing and transferring.
 function vault_owner_id($con, $vid) {
@@ -278,77 +292,6 @@ function vault_transfer_owner($con, $row, $actorUid, $newOwnerUid) {
     return null;
 }
 
-// Remove one person's access, properly. Deleting their row is NOT revocation: anyone
-// holding a copy of that row plus the ciphertext can still recover the key offline and
-// read the vault forever. So the data key is REPLACED and the payload re-encrypted
-// under it, which makes every previously-issued wrap useless.
-//
-// The unavoidable consequence: only the person performing the removal has typed a
-// keyword, so only THEIR slot can be re-wrapped. Every other slot is dropped and has
-// to re-join by invite. Pending invites are dropped too, since they carry the old key.
-// Returns null on success, or an error string.
-function vault_revoke($con, $row, $actorUid, $kw) {
-    $vid = (int)$row['id'];
-    if ((int)$row['format'] !== 2) return 'This vault is not on the shared-capable format.';
-    // 2026-09-03: SECURITY - the engine enforces ownership itself, not just the handler.
-    //   This function deletes every keyslot except the caller's own, so if a guest ever
-    //   reached it they would delete the OWNER'S entry and take the vault over. Guarding
-    //   only at the handler left that one line away from a takeover. Never again.
-    if ((int)($row['owner_id'] ?? 0) !== (int)$actorUid) return 'Only the owner of this vault can remove access.';
-    $open = vault_try_open($row, $kw);
-    if ($open === false) return 'Wrong keyword - nothing was changed.';
-    $payload = $open[0];
-
-    $dek2 = v_new_dek();
-    $body = v_encrypt_dek($payload, $dek2);
-    $slot = v_wrap($dek2, $kw, VAULT_ITER);
-    if ($body === false || $slot === false)          return 'Self-check failed; nothing was changed.';
-    if (v_decrypt_dek($body, $dek2) !== $payload)    return 'Self-check failed; nothing was changed.';
-    if (v_unwrap($slot, $kw) !== $dek2)              return 'Self-check failed; nothing was changed.';
-
-    $ok = false;
-    if (mysqli_begin_transaction($con)) do {   // 2026-09-07 (security review): skip the block if the txn could not start
-        $d = mysqli_prepare($con, "DELETE FROM vault_keyslot WHERE vault_id=? AND user_id<>?");
-        if (!$d) break;
-        mysqli_stmt_bind_param($d, 'ii', $vid, $actorUid);
-        if (!mysqli_stmt_execute($d)) break;
-
-        $u = mysqli_prepare($con, "UPDATE vault_keyslot SET iterations=?,salt=?,nonce=?,tag=?,wrapped_dek=? WHERE vault_id=? AND user_id=?");
-        if (!$u) break;
-        mysqli_stmt_bind_param($u, 'issssii', $slot['iter'], $slot['salt'], $slot['nonce'], $slot['tag'], $slot['ct'], $vid, $actorUid);
-        if (!mysqli_stmt_execute($u) || mysqli_stmt_affected_rows($u) !== 1) break;
-
-        // 2026-09-08 (second independent review, HIGH): the owner clause and the affected-rows
-        //   check are NOT redundant with the guard at the top of this function. That guard reads
-        //   $row['owner_id'] from a snapshot taken outside any transaction, and the three
-        //   derivations above spend seconds before this write - long enough for the same owner to
-        //   commit a transfer_confirm from a second session. Without a predicate here the stale
-        //   snapshot would win: this deletes every keyslot but the actor's and re-keys the payload,
-        //   so the NEW owner would be left owning a vault with no keyslot of their own - unopenable
-        //   forever, with the ex-owner holding sole access. Now it affects 0 rows and rolls back.
-        //   The nonce is fresh random on every call, so a successful write always changes the row.
-        $v = mysqli_prepare($con, "UPDATE vault SET nonce=?,tag=?,ciphertext=? WHERE id=? AND format=2 AND user_id=?");
-        if (!$v) break;
-        mysqli_stmt_bind_param($v, 'sssii', $body['nonce'], $body['tag'], $body['ct'], $vid, $actorUid);
-        if (!mysqli_stmt_execute($v) || mysqli_stmt_affected_rows($v) !== 1) break;
-
-        $ci = mysqli_prepare($con, "DELETE FROM vault_invite WHERE vault_id=? AND used_at IS NULL");
-        if (!$ci) break;
-        mysqli_stmt_bind_param($ci, 'i', $vid);
-        if (!mysqli_stmt_execute($ci)) break;
-
-        // prove the actor can still open it, before committing anything
-        $back = null;
-        foreach (vault_rows_for($con, $actorUid) as $r) if ((int)$r['id'] === $vid) $back = $r;
-        if (!$back) break;
-        $chk = vault_try_open($back, $kw);
-        if ($chk === false || $chk[0] !== $payload) break;
-        $ok = true;
-    } while (false);
-    if (!$ok) { mysqli_rollback($con); return 'Could not complete the removal; nothing was changed.'; }
-    mysqli_commit($con);
-    return null;
-}
 
 // 2026-09-05: Delete a vault outright. Unlike every other privileged action this needs no
 // keyword, because nothing is decrypted or re-encrypted - the row simply goes. That is
@@ -392,181 +335,327 @@ function vault_delete($con, $row, $actorUid) {
     mysqli_commit($con);
     return null;
 }
-// Write an edited payload back. Returns null on success, or an error string.
-// Under format 2 the payload is re-encrypted with the SAME DEK, so everyone else's
-// keyslot keeps working, and a new keyword re-wraps only the caller's own keyslot.
-// 2026-09-08 (internal audit F2, LOW/structural): invite creation was the ONE damaging action with
-//   no engine-level authorization. The handler checked vault_is_owner(), a step-up code and the
-//   keyword - so it was not exploitable - but every other write that can lose or leak a seed
-//   (vault_save, vault_delete, vault_transfer_owner, vault_revoke) re-proves ownership INSIDE the
-//   function that does the writing, precisely so a refactor upstream cannot quietly drop the check.
-//   Handing someone a full key to a seed is the highest-privilege action in the app; it should not
-//   be the only one relying on its caller. Same shape and same return convention as vault_save():
-//   null on success, an error string otherwise, and nothing is written unless the self-check passes.
-function vault_invite_create($con, $row, $uid, $code, $label, $dek) {
+
+
+
+/* 2026-12-07 (PQ 3b): save what the BROWSER encrypted. The server never sees the keyword, the new
+   keyword or the phrase, so it cannot re-open the vault to prove the write the way vault_save()
+   does. What replaces that proof: the browser self-checks the exact bytes before sending them
+   (decrypts the new ciphertext, unwraps the new keyslot), and this function proves the DATABASE
+   holds exactly those bytes by reading both rows back inside the transaction. Together that is the
+   same guarantee: the stored rows are a vault that opens.
+   $mode: 'body'   - same data key, new ciphertext only (no keyword change);
+          'rotate' - new data key + new ciphertext + the caller's keyslot (sole holder: retires the
+                     old keyword completely - vault_save()'s rotation);
+          'rewrap' - same data key, new ciphertext, the caller's keyslot re-wrapped (shared vault:
+                     every other holder keeps their access - vault_save()'s re-wrap).
+   ⚠️ The keyslot count is LOCKED and checked here, not trusted from the browser: a rotation on a
+   shared vault would leave every other keyslot wrapping a dead key - permanent loss for them. So
+   rotate needs exactly one keyslot and rewrap needs more than one; anything else changes nothing.
+   ⚠️ The caller's keyslot must still carry $oldVer (the verifier the request was authorised
+   against). A rotation or revoke from another tab changes or clears it, and writing a ciphertext
+   under the old data key after that would make the vault unopenable.
+   The keyslot UPDATE sets auth_verifier in the same statement (the Phase 2 rule).
+   Returns null on success, or an error string - same convention as vault_save(). */
+// 2026-12-07 (pre-push review): a rotation also cancels the vault's pending invites in the same
+//   transaction - each one wraps the OLD data key, so after the rotation it could only fail (or worse,
+//   let a redeem add a keyslot for a dead key that blocks the owner's next rotation). $cancelled
+//   reports how many, for the message; 0 on any failure, because then nothing was changed.
+function vault_save_v2($con, $row, $uid, $mode, $body, $slot, $newVer, $oldVer, &$cancelled = null) {
+    $cancelled = 0;
+    $vid = (int)$row['id'];
+    if ((int)$row['format'] !== 2 || (int)($row['owner_id'] ?? 0) !== (int)$uid) return 'Only the owner of this vault can change what it contains.';
+    if (!in_array($mode, ['body', 'rotate', 'rewrap'], true) || (($mode === 'body') !== ($slot === null))) return 'Could not save changes.';
+    $stale = 'This vault changed in another window. Reload it and try again - nothing was changed.';
+    $err = 'Could not save changes.'; $ok = false;
+    if (mysqli_begin_transaction($con)) do {
+        $s = mysqli_prepare($con, "SELECT auth_verifier FROM vault_keyslot WHERE vault_id=? AND user_id=? FOR UPDATE");
+        if (!$s) break;
+        mysqli_stmt_bind_param($s, 'ii', $vid, $uid); mysqli_stmt_execute($s);
+        $r = mysqli_stmt_get_result($s); $mine = $r ? mysqli_fetch_row($r) : null;
+        if (!$mine || $mine[0] === null || !hash_equals((string)$mine[0], (string)$oldVer)) { $err = $stale; break; }
+        $c = mysqli_prepare($con, "SELECT COUNT(*) FROM vault_keyslot WHERE vault_id=? FOR UPDATE");
+        if (!$c) break;
+        mysqli_stmt_bind_param($c, 'i', $vid); mysqli_stmt_execute($c);
+        $r = mysqli_stmt_get_result($c); $n = $r ? (int)mysqli_fetch_row($r)[0] : -1;
+        if (($mode === 'rotate' && $n !== 1) || ($mode === 'rewrap' && $n < 2)) { $err = $stale; break; }
+        if ($mode === 'rotate') {   // 2026-12-07 (pre-push review): see the note above the function
+            $ci = mysqli_prepare($con, "DELETE FROM vault_invite WHERE vault_id=? AND used_at IS NULL");
+            if (!$ci) break;
+            mysqli_stmt_bind_param($ci, 'i', $vid);
+            if (!mysqli_stmt_execute($ci)) break;
+            $cancelled = mysqli_stmt_affected_rows($ci);
+        }
+        $u = mysqli_prepare($con, "UPDATE vault SET nonce=?,tag=?,ciphertext=? WHERE id=? AND format=2 AND user_id=?");
+        if (!$u) break;
+        mysqli_stmt_bind_param($u, 'sssii', $body['nonce'], $body['tag'], $body['ct'], $vid, $uid);
+        if (!mysqli_stmt_execute($u) || mysqli_stmt_affected_rows($u) !== 1) break;
+        if ($slot !== null) {
+            $k = mysqli_prepare($con, "UPDATE vault_keyslot SET iterations=?,salt=?,nonce=?,tag=?,wrapped_dek=?,auth_verifier=?
+                                       WHERE vault_id=? AND user_id=? AND auth_verifier=?");
+            if (!$k) break;
+            mysqli_stmt_bind_param($k, 'isssssiis', $slot['iter'], $slot['salt'], $slot['nonce'], $slot['tag'], $slot['ct'], $newVer, $vid, $uid, $oldVer);
+            if (!mysqli_stmt_execute($k) || mysqli_stmt_affected_rows($k) !== 1) break;
+        }
+        // read back: the database must hold EXACTLY the bytes the browser verified
+        $b = mysqli_prepare($con, "SELECT nonce, tag, ciphertext FROM vault WHERE id=?");
+        if (!$b) break;
+        mysqli_stmt_bind_param($b, 'i', $vid); mysqli_stmt_execute($b);
+        $r = mysqli_stmt_get_result($b); $got = $r ? mysqli_fetch_row($r) : null;
+        if (!$got || $got[0] !== $body['nonce'] || $got[1] !== $body['tag'] || $got[2] !== $body['ct']) break;
+        if ($slot !== null) {
+            $b = mysqli_prepare($con, "SELECT iterations, salt, nonce, tag, wrapped_dek, auth_verifier FROM vault_keyslot WHERE vault_id=? AND user_id=?");
+            if (!$b) break;
+            mysqli_stmt_bind_param($b, 'ii', $vid, $uid); mysqli_stmt_execute($b);
+            $r = mysqli_stmt_get_result($b); $got = $r ? mysqli_fetch_row($r) : null;
+            if (!$got || (int)$got[0] !== (int)$slot['iter'] || $got[1] !== $slot['salt'] || $got[2] !== $slot['nonce']
+                || $got[3] !== $slot['tag'] || $got[4] !== $slot['ct'] || $got[5] !== $newVer) break;
+        }
+        $ok = true;
+    } while (false);
+    if (!$ok) { mysqli_rollback($con); $cancelled = 0; return $err; }
+    mysqli_commit($con);
+    return null;
+}
+
+/* 2026-12-07 (PQ 3c): "does this NEW keyword also open another of my vaults?" without the keyword.
+   $refs / $aks are parallel lists from the browser: a vault reference and the authkey it derived for
+   that vault's keyslot under the new keyword. A match against that slot's verifier means the same
+   keyword opens it. Bounded by COLLISION_CHECK_MAX like the old vault_keyword_collision(). Only
+   enrolled slots can be compared. Used by save_v2 (keyword change) and create_v2. */
+// 2026-12-07 (pre-push review): each authkey compared here is an UNCOUNTED keyword test, so the
+//   browser's list is not trusted: (1) the COLLISION_CHECK_MAX bound kw_salts applies is enforced here
+//   too - more than that many OTHER vaults and nothing is compared, whatever the request carries;
+//   (2) one proof per vault - a list padded with several guesses for the same vault compares only the first.
+function cv_collisions($con, $uid, $exceptId, array $refs, array $aks) {
+    $rows = [];
+    foreach (vault_rows_for($con, $uid) as $r) $rows[(int)$r['id']] = $r;
+    if (count($rows) - (isset($rows[(int)$exceptId]) ? 1 : 0) > COLLISION_CHECK_MAX) return 0;
+    $refs = array_values($refs); $aks = array_values($aks);
+    $n = 0; $seen = [];
+    for ($i = 0; $i < min(count($refs), count($aks), COLLISION_CHECK_MAX); $i++) {
+        if (!is_string($refs[$i]) || !is_string($aks[$i])) continue;
+        $id = cv_deref($refs[$i], array_keys($rows), 'vault');
+        if ($id <= 0 || $id === (int)$exceptId || isset($seen[$id])) continue;
+        $seen[$id] = true;
+        if ($rows[$id]['k_ver'] === null) continue;
+        $ak = base64_decode((string)$aks[$i], true);
+        $x = cv_verifier($ak === false ? '' : $ak);
+        if ($x !== false && hash_equals((string)$rows[$id]['k_ver'], $x)) $n++;
+    }
+    return $n;
+}
+
+/* 2026-12-07 (PQ 3c): create a vault from what the BROWSER built - a format-2 vault from the start
+   (data key, padded ciphertext, owner keyslot and its verifier), so it opens keyword-free on the
+   very first unlock and the keyword and phrase never reach the server.
+   Same shape as vault_upgrade_v2(): one transaction; the per-account cap re-checked with the rows
+   LOCKED (two tabs cannot both squeeze under it); both rows read back byte for byte before commit.
+   Returns [newVaultId, null] or [0, errorString]. */
+function vault_create_v2($con, $uid, $body, $slot, $ver, $nameEnc) {
+    $err = 'Could not store vault.'; $ok = false; $vid = 0;
+    if (mysqli_begin_transaction($con)) do {
+        $c = mysqli_prepare($con, "SELECT COUNT(*) FROM vault WHERE user_id=? FOR UPDATE");
+        if (!$c) break;
+        mysqli_stmt_bind_param($c, 'i', $uid); mysqli_stmt_execute($c);
+        $r = mysqli_stmt_get_result($c); $n = $r ? (int)mysqli_fetch_row($r)[0] : PHP_INT_MAX;
+        if ($n >= MAX_VAULTS_PER_ACCOUNT) { $err = 'You have reached the maximum of '.MAX_VAULTS_PER_ACCOUNT.' vaults for one account.'; break; }
+        $zero = 0; $unused = random_bytes(16);   // iterations/salt are unused under format 2, but NOT NULL
+        $i = mysqli_prepare($con, "INSERT INTO vault (user_id,iterations,salt,nonce,tag,ciphertext,name_enc,format) VALUES (?,?,?,?,?,?,?,2)");
+        if (!$i) break;
+        mysqli_stmt_bind_param($i, 'iisssss', $uid, $zero, $unused, $body['nonce'], $body['tag'], $body['ct'], $nameEnc);
+        if (!mysqli_stmt_execute($i) || mysqli_stmt_affected_rows($i) !== 1) break;
+        $vid = (int)mysqli_insert_id($con);
+        $label = ak_encrypt('owner', ak_ctx_label($vid));
+        if ($vid <= 0 || $label === false) break;
+        $k = mysqli_prepare($con, "INSERT INTO vault_keyslot (vault_id,user_id,label_enc,iterations,salt,nonce,tag,wrapped_dek,auth_verifier) VALUES (?,?,?,?,?,?,?,?,?)");
+        if (!$k) break;
+        mysqli_stmt_bind_param($k, 'iisisssss', $vid, $uid, $label, $slot['iter'], $slot['salt'], $slot['nonce'], $slot['tag'], $slot['ct'], $ver);
+        if (!mysqli_stmt_execute($k) || mysqli_stmt_affected_rows($k) !== 1) break;
+        // read back: the database must hold EXACTLY the bytes the browser verified
+        $b = mysqli_prepare($con, "SELECT nonce, tag, ciphertext, format, user_id FROM vault WHERE id=?");
+        if (!$b) break;
+        mysqli_stmt_bind_param($b, 'i', $vid); mysqli_stmt_execute($b);
+        $r = mysqli_stmt_get_result($b); $got = $r ? mysqli_fetch_row($r) : null;
+        if (!$got || $got[0] !== $body['nonce'] || $got[1] !== $body['tag'] || $got[2] !== $body['ct']
+            || (int)$got[3] !== 2 || (int)$got[4] !== (int)$uid) break;
+        $b = mysqli_prepare($con, "SELECT iterations, salt, nonce, tag, wrapped_dek, auth_verifier FROM vault_keyslot WHERE vault_id=? AND user_id=?");
+        if (!$b) break;
+        mysqli_stmt_bind_param($b, 'ii', $vid, $uid); mysqli_stmt_execute($b);
+        $r = mysqli_stmt_get_result($b); $got = $r ? mysqli_fetch_row($r) : null;
+        if (!$got || (int)$got[0] !== (int)$slot['iter'] || $got[1] !== $slot['salt'] || $got[2] !== $slot['nonce']
+            || $got[3] !== $slot['tag'] || $got[4] !== $slot['ct'] || $got[5] !== $ver) break;
+        $ok = true;
+    } while (false);
+    if (!$ok) { mysqli_rollback($con); return [0, $err]; }
+    mysqli_commit($con);
+    return [$vid, null];
+}
+
+/* 2026-12-07 (PQ 3d): invites made in the BROWSER. The browser generated the code, wrapped the data
+   key under PBKDF2(code) and sends only the lookup token HMAC(code, label) - never the code. Stored
+   as code_hash = HMAC(lookup, APP_KEY), so neither the database nor a recording holds the code or
+   anything that redeems it. Same row shape as vault_invite_create(); read back before commit. */
+function cv_invite_hash_v2($lookup) { return hash_hmac('sha256', $lookup, APP_KEY, true); }
+function vault_invite_create_v2($con, $row, $uid, $lookup, $label, $wrap) {
     $vid = (int)$row['id'];
     if ((int)($row['owner_id'] ?? 0) !== (int)$uid) return 'Only the owner of this vault can invite people to it.';
     if ((int)$row['format'] !== 2)                  return 'This vault is not on the shared-capable format yet.';
-    $wrap = v_wrap($dek, $code, VAULT_ITER);
-    $lab  = ak_encrypt($label, ak_ctx_label($vid));
-    if ($wrap === false || $lab === false || v_unwrap($wrap, $code) !== $dek) return 'Self-check failed; no invite was created.';
-    $hash = invite_hash($code); $ttl = (int)INVITE_TTL_HOURS;
-    $i = mysqli_prepare($con, "INSERT INTO vault_invite (vault_id,created_by,code_hash,label_enc,iterations,salt,nonce,tag,wrapped_dek,expires_at) VALUES (?,?,?,?,?,?,?,?,?, DATE_ADD(NOW(), INTERVAL ? HOUR))");
-    if (!$i) return 'Could not create the invite.';
-    mysqli_stmt_bind_param($i, 'iississssi', $vid, $uid, $hash, $lab, $wrap['iter'], $wrap['salt'], $wrap['nonce'], $wrap['tag'], $wrap['ct'], $ttl);
-    if (!mysqli_stmt_execute($i) || mysqli_stmt_affected_rows($i) !== 1) return 'Could not create the invite.';
+    $lab = ak_encrypt($label, ak_ctx_label($vid));
+    if ($lab === false) return 'Could not create the invite.';
+    $hash = cv_invite_hash_v2($lookup); $ttl = (int)INVITE_TTL_HOURS; $ok = false;
+    if (mysqli_begin_transaction($con)) do {
+        $i = mysqli_prepare($con, "INSERT INTO vault_invite (vault_id,created_by,code_hash,label_enc,iterations,salt,nonce,tag,wrapped_dek,expires_at) VALUES (?,?,?,?,?,?,?,?,?, DATE_ADD(NOW(), INTERVAL ? HOUR))");
+        if (!$i) break;
+        mysqli_stmt_bind_param($i, 'iississssi', $vid, $uid, $hash, $lab, $wrap['iter'], $wrap['salt'], $wrap['nonce'], $wrap['tag'], $wrap['ct'], $ttl);
+        if (!mysqli_stmt_execute($i) || mysqli_stmt_affected_rows($i) !== 1) break;
+        $iid = (int)mysqli_insert_id($con);
+        $b = mysqli_prepare($con, "SELECT code_hash, iterations, salt, nonce, tag, wrapped_dek FROM vault_invite WHERE id=?");
+        if (!$b) break;
+        mysqli_stmt_bind_param($b, 'i', $iid); mysqli_stmt_execute($b);
+        $r = mysqli_stmt_get_result($b); $got = $r ? mysqli_fetch_row($r) : null;
+        if (!$got || $got[0] !== $hash || (int)$got[1] !== (int)$wrap['iter'] || $got[2] !== $wrap['salt'] || $got[3] !== $wrap['nonce']
+            || $got[4] !== $wrap['tag'] || $got[5] !== $wrap['ct']) break;
+        $ok = true;
+    } while (false);
+    if (!$ok) { mysqli_rollback($con); return 'Could not create the invite.'; }
+    mysqli_commit($con);
     return null;
 }
 
-/* 2026-09-08 (Pass 7): let a keyslot holder change THEIR OWN keyword.
-   Until now `new_keyword` existed in exactly one place - the owner-only update handler, which
-   rejects a non-owner before vault_save() is ever reached - so a guest whose keyword had leaked
-   could do nothing about it themselves. Their only remedy was to ask the owner to remove them and
-   re-invite them, which is a strange thing to need a second person for, and it means the sensible
-   reaction to "I think my keyword is compromised" was unavailable to exactly the people most
-   likely to need it.
-   This re-wraps ONE keyslot: the caller's. It deliberately does NOT touch vault.ciphertext and
-   does NOT mint a new data key. That is what makes it safe for a shared vault - the owner and
-   every other holder are unaffected BY CONSTRUCTION rather than by remembering to be careful.
-   ⚠️ Do NOT "improve" this into rotating the data key. A new key invalidates every other keyslot,
-   and no other holder's keyword is available here to re-wrap with, so a guest rotating would lock
-   the owner out of their own vault. Rotation belongs to vault_save(), which only does it when the
-   caller is the sole holder.
-   Owner-only actions stay owner-only: this grants nobody access, changes no content, and cannot
-   remove anyone. It is the one thing a guest should be able to do alone.
-   Returns null on success, or an error string - same convention as vault_save(). */
-function vault_rewrap_slot($con, $row, $uid, $kw, $newkw) {
+/* 2026-12-07 (PQ 3d): the redeem checks, shared by redeem_fetch (before the browser does any work) and
+   vault_redeem_v2 (again, under lock). Same order and wording as the redeem handler. Returns
+   [inviteRow, null] or [null, message]. $forUpdate locks the row inside a transaction. */
+function cv_invite_check($con, $lookup, $uid, $forUpdate = false) {
+    $hash = cv_invite_hash_v2($lookup);
+    $st = mysqli_prepare($con, "SELECT * FROM vault_invite WHERE code_hash=? LIMIT 1" . ($forUpdate ? " FOR UPDATE" : ""));
+    if (!$st) return [null, 'Could not join that vault; nothing was changed. Try again.'];
+    mysqli_stmt_bind_param($st, 's', $hash); mysqli_stmt_execute($st);
+    $res = mysqli_stmt_get_result($st); $inv = $res ? mysqli_fetch_assoc($res) : null;
+    if (!$inv)                                   return [null, 'No open invite matches that code.'];
+    if ($inv['used_at'] !== null)                return [null, 'That invite has already been used. Ask for a new one.'];
+    if (strtotime($inv['expires_at']) <= time()) return [null, 'That invite has expired. Ask for a new one.'];
+    if ((int)$inv['fails'] >= INVITE_MAX_FAILS)  return [null, 'That invite was tried too many times and is no longer valid.'];
+    if ($inv['wrapped_dek'] === null)            return [null, 'That invite is no longer usable. Ask for a new one.'];
+    $vid = (int)$inv['vault_id'];
+    $have = mysqli_prepare($con, "SELECT id FROM vault_keyslot WHERE vault_id=? AND user_id=? LIMIT 1" . ($forUpdate ? " FOR UPDATE" : ""));
+    if (!$have) return [null, 'Could not join that vault; nothing was changed. Try again.'];
+    mysqli_stmt_bind_param($have, 'ii', $vid, $uid); mysqli_stmt_execute($have);
+    $hr = mysqli_stmt_get_result($have);
+    if ($hr && mysqli_fetch_assoc($hr)) return [null, 'You already have access to that vault with your own keyword.'];
+    return [$inv, null];
+}
+
+/* 2026-12-07 (PQ 3d): join a vault with a keyslot the BROWSER built (it unwrapped the data key with the
+   code, proved it decrypts this vault, and wrapped it under the new keyword). One transaction: the
+   invite re-checked under lock, the keyslot inserted WITH its verifier (enrolled from the start),
+   the invite consumed only if still unused, the keyslot read back. Returns [vaultId, null] or [0, msg]. */
+function vault_redeem_v2($con, $uid, $lookup, $slot, $ver) {
+    $err = 'Could not join that vault; nothing was changed. Try again.'; $ok = false; $vid = 0;
+    if (mysqli_begin_transaction($con)) do {
+        [$inv, $e] = cv_invite_check($con, $lookup, $uid, true);
+        if ($inv === null) { $err = $e; break; }
+        $vid = (int)$inv['vault_id'];
+        $i = mysqli_prepare($con, "INSERT INTO vault_keyslot (vault_id,user_id,label_enc,iterations,salt,nonce,tag,wrapped_dek,auth_verifier) VALUES (?,?,?,?,?,?,?,?,?)");
+        if (!$i) break;
+        mysqli_stmt_bind_param($i, 'iisisssss', $vid, $uid, $inv['label_enc'], $slot['iter'], $slot['salt'], $slot['nonce'], $slot['tag'], $slot['ct'], $ver);
+        if (!mysqli_stmt_execute($i) || mysqli_stmt_affected_rows($i) !== 1) break;
+        $m = mysqli_prepare($con, "UPDATE vault_invite SET used_at=NOW(), wrapped_dek=NULL WHERE id=? AND used_at IS NULL");
+        if (!$m) break;
+        mysqli_stmt_bind_param($m, 'i', $inv['id']);
+        if (!mysqli_stmt_execute($m) || mysqli_stmt_affected_rows($m) !== 1) break;
+        $b = mysqli_prepare($con, "SELECT iterations, salt, nonce, tag, wrapped_dek, auth_verifier FROM vault_keyslot WHERE vault_id=? AND user_id=?");
+        if (!$b) break;
+        mysqli_stmt_bind_param($b, 'ii', $vid, $uid); mysqli_stmt_execute($b);
+        $r = mysqli_stmt_get_result($b); $got = $r ? mysqli_fetch_row($r) : null;
+        if (!$got || (int)$got[0] !== (int)$slot['iter'] || $got[1] !== $slot['salt'] || $got[2] !== $slot['nonce']
+            || $got[3] !== $slot['tag'] || $got[4] !== $slot['ct'] || $got[5] !== $ver) break;
+        $ok = true;
+    } while (false);
+    if (!$ok) { mysqli_rollback($con); return [0, $err]; }
+    mysqli_commit($con);
+    return [$vid, null];
+}
+
+/* 2026-12-07 (PQ 3e): a guest changes THEIR OWN keyword with a keyslot the browser re-wrapped (same
+   data key, new keyword). Same contract as vault_rewrap_slot(): this one keyslot only - never the
+   ciphertext, never a new data key, nobody else affected. Applies only while the slot still carries
+   $oldVer (the verifier the request was authorised against); writes the new verifier in the SAME
+   statement; reads the slot back. Returns null or an error string. */
+function vault_rewrap_slot_v2($con, $row, $uid, $slot, $newVer, $oldVer) {
     $vid = (int)$row['id'];
-    if ((int)$row['format'] !== 2)  return 'This vault is not on the shared-capable format.';
-    if ($newkw === '')              return 'Enter the new keyword.';
-    if ($row['k_ct'] === null)      return 'You do not have your own keyword on this vault.';
-    $open = vault_try_open($row, $kw);
-    if ($open === false)            return 'Wrong keyword - nothing was changed.';
-    $dek = $open[1];
-    if (!is_string($dek) || strlen($dek) !== 32) return 'Could not read this vault.';
-
-    $slot = v_wrap($dek, $newkw, VAULT_ITER);
-    if ($slot === false || v_unwrap($slot, $newkw) !== $dek) return 'Self-check failed; nothing was changed.';
-
-    $u = mysqli_prepare($con, "UPDATE vault_keyslot SET iterations=?,salt=?,nonce=?,tag=?,wrapped_dek=?
-                               WHERE vault_id=? AND user_id=?");
-    if (!$u) return 'Could not change your keyword.';
-    mysqli_stmt_bind_param($u, 'issssii', $slot['iter'], $slot['salt'], $slot['nonce'], $slot['tag'], $slot['ct'], $vid, $uid);
-    if (!mysqli_stmt_execute($u) || mysqli_stmt_affected_rows($u) !== 1) return 'Could not change your keyword.';
+    if ((int)$row['format'] !== 2 || $row['k_ct'] === null) return 'You do not have your own keyword on this vault.';
+    $err = 'Could not change your keyword.'; $ok = false;
+    if (mysqli_begin_transaction($con)) do {
+        $u = mysqli_prepare($con, "UPDATE vault_keyslot SET iterations=?,salt=?,nonce=?,tag=?,wrapped_dek=?,auth_verifier=?
+                                   WHERE vault_id=? AND user_id=? AND auth_verifier=?");
+        if (!$u) break;
+        mysqli_stmt_bind_param($u, 'isssssiis', $slot['iter'], $slot['salt'], $slot['nonce'], $slot['tag'], $slot['ct'], $newVer, $vid, $uid, $oldVer);
+        if (!mysqli_stmt_execute($u)) break;
+        if (mysqli_stmt_affected_rows($u) !== 1) { $err = 'This vault changed in another window. Reload it and try again - nothing was changed.'; break; }
+        $b = mysqli_prepare($con, "SELECT iterations, salt, nonce, tag, wrapped_dek, auth_verifier FROM vault_keyslot WHERE vault_id=? AND user_id=?");
+        if (!$b) break;
+        mysqli_stmt_bind_param($b, 'ii', $vid, $uid); mysqli_stmt_execute($b);
+        $r = mysqli_stmt_get_result($b); $got = $r ? mysqli_fetch_row($r) : null;
+        if (!$got || (int)$got[0] !== (int)$slot['iter'] || $got[1] !== $slot['salt'] || $got[2] !== $slot['nonce']
+            || $got[3] !== $slot['tag'] || $got[4] !== $slot['ct'] || $got[5] !== $newVer) break;
+        $ok = true;
+    } while (false);
+    if (!$ok) { mysqli_rollback($con); return $err; }
+    mysqli_commit($con);
     return null;
 }
 
-// 2026-09-08 (Pass 5): $rotated is an OUT parameter - true when the data key was actually
-//   replaced, false when the keyword was only re-wrapped around the existing one. The handler
-//   needs it to tell the owner the truth, and only this function knows which happened. By
-//   reference with a default, so it cannot break a caller that does not care.
-function vault_save($con, $row, $uid, $kw, $newkw, $payload, $dek, &$rotated = null) {
-    $rotated = false;
+/* 2026-12-07 (PQ 3e): remove access = DATA KEY ROTATION, from what the browser built: a new data key,
+   the phrase re-encrypted under it, and the owner's keyslot re-wrapped (same keyword, new salt, new
+   verifier). Same steps and order as vault_revoke(): every OTHER keyslot deleted (a retained slot plus
+   the old ciphertext would still yield the old key offline), the owner's slot and the ciphertext
+   replaced, pending invites deleted. The server cannot re-open the vault to prove it as
+   vault_revoke() does; the browser self-checked the exact bytes and both rows are read back here.
+   The owner's slot must still carry $oldVer, locked, before anything is touched. */
+function vault_revoke_v2($con, $row, $uid, $body, $slot, $newVer, $oldVer) {
     $vid = (int)$row['id'];
-    // 2026-09-03: SECURITY - only the owner may change what a vault CONTAINS. A guest
-    //   holding a keyslot can read the seed (that is the point of sharing) but must not
-    //   be able to overwrite it: this vault is a backup, so a silent corruption would
-    //   only surface on the day it is actually needed. Enforced here, in the function
-    //   that does the writing, not merely in the request handler.
-    if ((int)($row['owner_id'] ?? 0) !== (int)$uid) return 'Only the owner of this vault can change what it contains.';
-    if ((int)$row['format'] === 2) {
-        /* 2026-09-08 (Pass 5): ROTATE THE DATA KEY when a new keyword is set and doing so costs
-           nobody their access. Until now a keyword change only RE-WRAPPED the same DEK, so the old
-           keyword plus a copy of the old keyslot row and ciphertext still derived that DEK - for
-           ever. "Change your keyword because it may have leaked" therefore changed the label on the
-           lock and not the lock, and a sole owner had no re-key path at all: vault_revoke() is the
-           only other caller of v_new_dek() and it refuses to remove your own keyslot.
-           Rotation is only safe to do silently when there is exactly ONE keyslot, because a new DEK
-           invalidates every OTHER keyslot and nobody else's keyword is available here to re-wrap
-           with. A shared vault therefore keeps the re-wrap and the handler says so explicitly;
-           re-keying a shared vault means removing everyone, which is what vault_revoke() already
-           does and already warns about.
-           Cost: unchanged at two derivations (wrap + self-check) - v_new_dek and v_encrypt_dek do
-           no KDF work - plus one for the read-back below.
-           ⚠️ The danger here is asymmetric and permanent: ciphertext written under the new DEK while
-           the keyslot still wraps the old one is a vault that can never be opened again. So every
-           check is made BEFORE any write, both writes are mandatory and verified to touch exactly
-           one row, and the row is then re-opened through the real code path INSIDE the transaction.
-           Anything short of all of that rolls back. Same shape as vault_upgrade_v2(). */
-        $rotate = false;
-        if ($newkw !== '') {
-            $slotCount = 0;
-            $sc = mysqli_prepare($con, "SELECT COUNT(*) c FROM vault_keyslot WHERE vault_id=?");
-            if (!$sc) return 'Could not save changes.';          // fail closed: never guess at this
-            mysqli_stmt_bind_param($sc, 'i', $vid); mysqli_stmt_execute($sc);
-            $scr = mysqli_stmt_get_result($sc); $scrow = $scr ? mysqli_fetch_assoc($scr) : null;
-            if (!$scrow) return 'Could not save changes.';
-            $slotCount = (int)$scrow['c'];
-            $rotate = ($slotCount === 1);
-        }
-
-        $dekOut = $rotate ? v_new_dek() : $dek;
-        $body   = v_encrypt_dek($payload, $dekOut);
-        if ($body === false || v_decrypt_dek($body, $dekOut) !== $payload) return 'Update self-check failed; nothing changed.';
-        $newslot = null;
-        if ($newkw !== '') {
-            $newslot = v_wrap($dekOut, $newkw, VAULT_ITER);
-            if ($newslot === false || v_unwrap($newslot, $newkw) !== $dekOut) return 'Update self-check failed; nothing changed.';
-        }
-        // a rotation MUST write the keyslot; there is no valid outcome where only one of the two lands
-        if ($rotate && $newslot === null) return 'Update self-check failed; nothing changed.';
-        $ok = false;
-        if (mysqli_begin_transaction($con)) do {   // 2026-09-07 (security review): skip the block if the txn could not start
-            // 2026-09-08 (second independent review): owner clause + affected-rows check. The
-            //   guard at the top of this function reads a snapshot taken outside the transaction,
-            //   and vault_try_open() spends ~1s before we get here, so an ex-owner racing their own
-            //   transfer could overwrite the seed of a vault they no longer own. This was also the
-            //   only write in the file with neither a scope clause nor a result check, so a
-            //   rejected write (e.g. a payload too long for varbinary(2048) on a strict server)
-            //   committed silently and reported "Vault updated" while the edit was discarded.
-            $u = mysqli_prepare($con, "UPDATE vault SET nonce=?,tag=?,ciphertext=? WHERE id=? AND format=2 AND user_id=?");
-            if (!$u) break;
-            mysqli_stmt_bind_param($u, 'sssii', $body['nonce'], $body['tag'], $body['ct'], $vid, $uid);
-            if (!mysqli_stmt_execute($u) || mysqli_stmt_affected_rows($u) !== 1) break;
-            if ($newslot !== null) {
-                $k = mysqli_prepare($con, "UPDATE vault_keyslot SET iterations=?,salt=?,nonce=?,tag=?,wrapped_dek=?
-                                           WHERE vault_id=? AND user_id=?");
-                if (!$k) break;
-                mysqli_stmt_bind_param($k, 'issssii', $newslot['iter'], $newslot['salt'], $newslot['nonce'], $newslot['tag'], $newslot['ct'], $vid, $uid);
-                if (!mysqli_stmt_execute($k) || mysqli_stmt_affected_rows($k) !== 1) break;
-            }
-            /* 2026-09-08 (Pass 5): after a ROTATION, prove the vault still opens - through the real
-               read path, with the real new keyword, while the transaction can still be undone. The
-               in-memory self-checks above prove the crypto; this proves the DATABASE holds what we
-               think it holds. Costs one derivation and is the difference between a failed update and
-               a permanently unopenable backup. Only on rotation: a plain re-wrap leaves the DEK and
-               the ciphertext consistent by construction. */
-            if ($rotate) {
-                $back = null;
-                foreach (vault_rows_for($con, $uid) as $r) if ((int)$r['id'] === $vid) $back = $r;
-                if (!$back || vault_try_open($back, $newkw) === false) break;
-            }
-            $ok = true;
-        } while (false);
-        if (!$ok) { mysqli_rollback($con); return 'Could not save changes.'; }
-        mysqli_commit($con);
-        $rotated = $rotate;
-        return null;
-    }
-    // format 1 — unchanged: the keyword encrypts the payload directly, so setting a new one
-    //   re-encrypts everything under it with a fresh salt and nonce. That is already a complete
-    //   re-key; there is no separate data key to rotate (2026-09-08, Pass 5).
-    $enckw = $newkw !== '' ? $newkw : $kw;
-    if ($newkw !== '') $rotated = true;
-    $rec = v_encrypt($payload, $enckw, VAULT_ITER);
-    if ($rec === false || v_decrypt($rec, $enckw) !== $payload) return 'Update self-check failed; nothing changed.';
-    // 2026-09-08 (second independent review): AND format=1, plus an affected-rows check. Without
-    //   the format predicate this branch could write a keyword-encrypted payload and a non-zero
-    //   iterations onto a row that a concurrent first-unlock auto-upgrade had just turned into
-    //   format 2 (VAULT_AUTO_UPGRADE is on, and vault_upgrade_v2 correctly guards its own write).
-    //   The keyslot would then unwrap fine while v_decrypt_dek failed, and nothing in the app ever
-    //   tries v_decrypt on a format-2 row - so the vault became permanently unopenable, silently.
-    //   Needs only two of the owner's own sessions (phone unlocking while the laptop saves), so it
-    //   is an accident waiting to happen rather than an attack. 0 rows now returns an error.
-    $u = mysqli_prepare($con, "UPDATE vault SET iterations=?,salt=?,nonce=?,tag=?,ciphertext=? WHERE id=? AND user_id=? AND format=1");
-    if (!$u) return 'Could not save changes.';
-    mysqli_stmt_bind_param($u, 'issssii', $rec['iter'], $rec['salt'], $rec['nonce'], $rec['tag'], $rec['ct'], $vid, $uid);
-    if (!mysqli_stmt_execute($u) || mysqli_stmt_affected_rows($u) !== 1) return 'Could not save changes.';
+    if ((int)$row['format'] !== 2) return 'This vault is not on the shared-capable format.';
+    if ((int)($row['owner_id'] ?? 0) !== (int)$uid) return 'Only the owner of this vault can remove access.';
+    $err = 'Could not complete the removal; nothing was changed.'; $ok = false;
+    if (mysqli_begin_transaction($con)) do {
+        $s = mysqli_prepare($con, "SELECT auth_verifier FROM vault_keyslot WHERE vault_id=? AND user_id=? FOR UPDATE");
+        if (!$s) break;
+        mysqli_stmt_bind_param($s, 'ii', $vid, $uid); mysqli_stmt_execute($s);
+        $r = mysqli_stmt_get_result($s); $mine = $r ? mysqli_fetch_row($r) : null;
+        if (!$mine || $mine[0] === null || !hash_equals((string)$mine[0], (string)$oldVer)) { $err = 'This vault changed in another window. Reload it and try again - nothing was changed.'; break; }
+        $d = mysqli_prepare($con, "DELETE FROM vault_keyslot WHERE vault_id=? AND user_id<>?");
+        if (!$d) break;
+        mysqli_stmt_bind_param($d, 'ii', $vid, $uid);
+        if (!mysqli_stmt_execute($d)) break;
+        $u = mysqli_prepare($con, "UPDATE vault_keyslot SET iterations=?,salt=?,nonce=?,tag=?,wrapped_dek=?,auth_verifier=? WHERE vault_id=? AND user_id=?");
+        if (!$u) break;
+        mysqli_stmt_bind_param($u, 'isssssii', $slot['iter'], $slot['salt'], $slot['nonce'], $slot['tag'], $slot['ct'], $newVer, $vid, $uid);
+        if (!mysqli_stmt_execute($u) || mysqli_stmt_affected_rows($u) !== 1) break;
+        $v = mysqli_prepare($con, "UPDATE vault SET nonce=?,tag=?,ciphertext=? WHERE id=? AND format=2 AND user_id=?");
+        if (!$v) break;
+        mysqli_stmt_bind_param($v, 'sssii', $body['nonce'], $body['tag'], $body['ct'], $vid, $uid);
+        if (!mysqli_stmt_execute($v) || mysqli_stmt_affected_rows($v) !== 1) break;
+        $ci = mysqli_prepare($con, "DELETE FROM vault_invite WHERE vault_id=? AND used_at IS NULL");
+        if (!$ci) break;
+        mysqli_stmt_bind_param($ci, 'i', $vid);
+        if (!mysqli_stmt_execute($ci)) break;
+        // read back: exactly the bytes the browser verified, and only the owner's keyslot left
+        $b = mysqli_prepare($con, "SELECT nonce, tag, ciphertext, (SELECT COUNT(*) FROM vault_keyslot WHERE vault_id=?) FROM vault WHERE id=?");
+        if (!$b) break;
+        mysqli_stmt_bind_param($b, 'ii', $vid, $vid); mysqli_stmt_execute($b);
+        $r = mysqli_stmt_get_result($b); $got = $r ? mysqli_fetch_row($r) : null;
+        if (!$got || $got[0] !== $body['nonce'] || $got[1] !== $body['tag'] || $got[2] !== $body['ct'] || (int)$got[3] !== 1) break;
+        $b = mysqli_prepare($con, "SELECT iterations, salt, nonce, tag, wrapped_dek, auth_verifier FROM vault_keyslot WHERE vault_id=? AND user_id=?");
+        if (!$b) break;
+        mysqli_stmt_bind_param($b, 'ii', $vid, $uid); mysqli_stmt_execute($b);
+        $r = mysqli_stmt_get_result($b); $got = $r ? mysqli_fetch_row($r) : null;
+        if (!$got || (int)$got[0] !== (int)$slot['iter'] || $got[1] !== $slot['salt'] || $got[2] !== $slot['nonce']
+            || $got[3] !== $slot['tag'] || $got[4] !== $slot['ct'] || $got[5] !== $newVer) break;
+        $ok = true;
+    } while (false);
+    if (!$ok) { mysqli_rollback($con); return $err; }
+    mysqli_commit($con);
     return null;
 }
 
@@ -632,202 +721,15 @@ const CV_CB_WORD   = 1300;  // an unknown word: ~log2(8000) common words
 const CV_CB_KNOWN  = 700;   // a word from the block list above: ~log2(128)
 const CV_CB_SEQ    = 700;   // a year, or a sequential/repeating digit run
 
-/** code points, so PHP and JS count the same units for multibyte input */
-function cv_chars($v) { $a = preg_split('//u', $v, -1, PREG_SPLIT_NO_EMPTY); return $a === false ? [] : $a; }
 
-/** leet-normalise: fold the substitutions a cracking rule set applies for free */
-// 2026-09-08 (second independent review): mb_strtolower, NOT strtolower. This is the case-folding
-//   step of the entropy gate, and the gate has two halves that must agree - PHP here, which
-//   ENFORCES the 65-bit floor, and the JS twin, which only shows the meter. strtolower() is
-//   byte-based and folds ASCII alone; JavaScript's toLowerCase() folds all of Unicode. Measured
-//   across 1,379 cased characters those two disagree on 676; mb_strtolower() agrees on all 1,379.
-//   The divergence ran SERVER-PERMISSIVE, the dangerous direction: "ÄÖÜÀÈÌÒÙäöüàèìòù" scored 81
-//   bits here and 40 in the browser, so the server accepted a keyword its own meter had refused.
-//   Unfolded "ÄÖÜ" counted as three more distinct symbols on top of "äöü", inflating the structural
-//   cap by ~5 bits per character. Greek and Cyrillic behaved identically.
-// ⚠️ mbstring is therefore a hard requirement, enforced in config.php so it is caught at install
-//   time. Do NOT add a strtolower() fallback here - that would restore this exact bug silently.
-function cv_leet($s) {
-    return strtr(mb_strtolower($s, 'UTF-8'), [
-        '0'=>'o','1'=>'i','3'=>'e','4'=>'a','5'=>'s','7'=>'t','8'=>'b','@'=>'a','$'=>'s',
-    ]);
-}
 
-/** 2026-09-08 (second independent review): one repeated character, or a straight run through the
- *  alphabet in either direction. Neither is a word, so neither may earn word credit. */
-function cv_is_repeat_or_run($tok) {
-    $n = strlen($tok);
-    if ($n < 3) return false;
-    if (count(array_unique(str_split($tok))) === 1) return true;          // aaa, zzz
-    $az = 'abcdefghijklmnopqrstuvwxyz';
-    return strpos($az, $tok) !== false || strpos(strrev($az), $tok) !== false;   // bcd, fed
-}
 
-/** 2026-09-08 (Pass 6): the longest run of characters two tokens share at the START or at the
- *  END. Used to charge a token only for its novel part - see the note in cv_kw_cap(). Plain
- *  byte comparison on ASCII lowercase, which is all cv_leet() can produce here, so PHP and the
- *  JS twin agree by construction. ⚠️ Must stay identical to cvAffix() in the browser copy. */
-function cv_affix($a, $b) {
-    $n = min(strlen($a), strlen($b));
-    $i = 0; while ($i < $n && $a[$i] === $b[$i]) $i++;
-    $j = 0; while ($j < $n && $a[strlen($a)-1-$j] === $b[strlen($b)-1-$j]) $j++;
-    return $i > $j ? $i : $j;
-}
 
-function cv_is_word_shaped($run) {
-    $n = strlen($run);
-    if ($n < 3) return false;
-    $v = preg_match_all('/[aeiouy]/', $run);
-    return $v * 5 >= $n;                      // at least one vowel per five letters
-}
 
-/** a keyboard walk or straight run covering most of the candidate */
-function cv_is_walk($alnum) {
-    $n = strlen($alnum);
-    if ($n < 4) return false;
-    $rows = ['qwertyuiop','asdfghjkl','zxcvbnm','1234567890','abcdefghijklmnopqrstuvwxyz'];
-    foreach ($rows as $r) {
-        $rr = strrev($r);
-        for ($len = $n; $len >= 4; $len--) {
-            for ($i = 0; $i + $len <= $n; $i++) {
-                $seg = substr($alnum, $i, $len);
-                if ($len * 10 >= $n * 7 && (strpos($r, $seg) !== false || strpos($rr, $seg) !== false)) return true;
-            }
-        }
-    }
-    return false;
-}
 
-function cv_digits_cheap($d) {
-    $n = strlen($d);
-    if ($n >= 2 && count(array_unique(str_split($d))) === 1) return true;         // 1111
-    if ($n === 4 && (strncmp($d, '19', 2) === 0 || strncmp($d, '20', 2) === 0)) return true;  // a year
-    if ($n >= 3 && (strpos('1234567890', $d) !== false || strpos('0987654321', $d) !== false)) return true;
-    return false;
-}
 
-/** the observed alphabet, in centibits per character - the same rate the base estimate uses, so
- *  unstructured content is never charged LESS by the ceiling than by the estimate it caps. */
-function cv_per_char($v) {
-    $cs = 0;
-    if (preg_match('/[a-z]/', $v))        $cs += 26;
-    if (preg_match('/[A-Z]/', $v))        $cs += 26;
-    if (preg_match('/[0-9]/', $v))        $cs += 10;
-    if (preg_match('/[^A-Za-z0-9]/', $v)) $cs += 33;
-    return CV_LOG2[$cs] ?? 100;
-}
 
-/** the structural ceiling, in centibits.
- *  Tokenising happens on the LEET-NORMALISED text, so "Tr0ub4dor" is seen as the one word it is
- *  rather than as five unrelated fragments. A word-shaped run is charged what a word costs; every
- *  other character is charged the candidate's own per-character rate, so a random string keeps its
- *  full value and only detectable structure is discounted. */
-function cv_kw_cap($v) {
-    $chars    = cv_chars($v);
-    $n        = count($chars);
-    $distinct = count(array_unique($chars));
-    $per      = cv_per_char($v);
-    $leet     = cv_leet($v);
-    $alnum    = preg_replace('/[^a-z0-9]/', '', $leet);
-    $letters  = preg_replace('/[^a-z]/', '', $leet);
 
-    $cap = 0;
-    // 2026-09-08 (second independent review): \x{FEFF} is grouped WITH whitespace, and the
-    //   separator test carries /u. Both were divergences from the browser twin, and both in the
-    //   dangerous direction - the server scored HIGHER than the meter, so it accepted keywords the
-    //   meter had rejected. The tokeniser's \s+ (with /u) already grouped U+00A0 and U+3000, but
-    //   the separator test below had NO /u, so those tokens fell through to the symbol branch and
-    //   earned ~6 bits each: "q<nbsp>19<nbsp>19<nbsp>cedar<nbsp>zebra<nbsp>7" scored 93 on the
-    //   server and 63 in the browser. U+FEFF was a second, separate case - JavaScript's \s matches
-    //   it and PCRE's does not. Measured over 2,250 candidates by the review: 22 crossed the floor,
-    //   every one of them server-permissive. ⚠️ Keep this class identical to the JS twin's \s.
-    preg_match_all('/[a-z]+|[0-9]+|[\s\x{FEFF}]+|[^a-z0-9\s\x{FEFF}]/u', $leet, $m);
-    $symSeen = []; $capSeen = [];
-    foreach ($m[0] as $tok) {
-        if (preg_match('/^[\s\x{FEFF}]+$/u', $tok)) continue;             // separators are free
-        if (preg_match('/^[a-z]+$/', $tok)) {
-            /* 2026-09-08 (Pass 6): charge a token only for what is NEW relative to the tokens
-               before it. Every rule above scores each token in ISOLATION, so a family of related
-               tokens was charged as if the members were independent - which is what let two shapes
-               clear the 65-bit floor while being trivially enumerable:
-                 "aab-aac-aad-aae-aaf-aag"      measured 66 (6 "words" x 11 bits)
-                 "zzz zzz1 zzz2 zzz3 zzz4 zzz5" measured 84
-               Both are one stem plus a counter, worth nowhere near that. The novel part of a token
-               is its length minus the longest prefix OR suffix it shares with any earlier token, so
-               "aac" after "aab" costs one character rather than a whole word.
-               ⚠️ min(), never max(): sharing an affix can only LOWER a charge. That is what keeps
-               real keywords untouched - a six-letter word sharing a three-letter suffix still has
-               three novel characters, which costs MORE than a word, so it stays at the word price.
-               Measured before shipping: across 423 candidates every change was downward and NOTHING
-               became newly acceptable; across 20,000 simulated Generate outputs there was no
-               additional failure. Re-measure both if you touch this.
-               Known and deliberate: this catches MECHANICAL families - shared affixes, counters,
-               repeats. It does NOT catch SEMANTIC ones, so "one-two-three-four-five-six" and
-               "red-orange-yellow-green-blue-indigo" still score 66 and are still accepted. Six
-               distinct word tokens floor the base estimate at 66, and separating a real six-word
-               passphrase from a named category needs category dictionaries, not arithmetic. */
-            $novel = strlen($tok);
-            foreach ($capSeen as $prev) {
-                $shared = cv_affix($prev, $tok);
-                if (strlen($tok) - $shared < $novel) $novel = strlen($tok) - $shared;
-            }
-            $capSeen[] = $tok;
-            // 2026-09-08 (second independent review): a letter run that is ONE character repeated
-            //   ("aaa", "zzz") or a straight alphabet run ("bcd") is not a word, whatever its vowel
-            //   ratio - it costs an attacker ~5 bits, not the ~13 a word costs. Without this the
-            //   cap sat ABOVE the base estimate and never bound, so "aaa-bbb-ccc-ddd-eee-fff" and
-            //   "bcd-cde-def-efg-fgh-ghi" both measured 66 and CLEARED the 65-bit floor while
-            //   "correct horse battery staple" was correctly refused at 44.
-            // ⚠️ Deliberately narrow: a token with 2+ distinct, non-consecutive letters ("ebb")
-            //   still earns full word credit, because the app's own 7-word generator emits exactly
-            //   that shape and a broader rule would push generated keywords under their own floor.
-            if (cv_is_repeat_or_run($tok))                  $charge = CV_CB_SEQ;
-            elseif (cv_is_word_shaped($tok))
-                $charge = in_array($tok, CV_KW_BLOCK, true) ? CV_CB_KNOWN : CV_CB_WORD;
-            else                                            $charge = strlen($tok) * $per;
-            $cap += min($charge, $novel * $per);            // see the novelty note above
-        } elseif (preg_match('/^[0-9]+$/', $tok)) {
-            $cap += cv_digits_cheap($tok) ? CV_CB_SEQ : strlen($tok) * $per;
-        } else {
-            // 2026-09-08: charge each DISTINCT symbol once. Picking "-" as a separator is one
-            //   decision, not one per occurrence; charging it five times gave a patterned keyword
-            //   ~29 bits of headroom purely from its delimiters.
-            if (!isset($symSeen[$tok])) { $symSeen[$tok] = 1; $cap += $per; }
-        }
-    }
-
-    /* hard ceilings that override the sum */
-    if ($letters !== '' && in_array($letters, CV_KW_BLOCK, true)) $cap = min($cap, 1200);
-    if (cv_is_walk($alnum))                                       $cap = min($cap, 1800);
-    if ($n > 0 && $distinct <= 4)                                 $cap = min($cap, 1200);
-    return $cap;
-}
-
-function cv_entropy($v) {
-    if ($v === '') return 0;
-    $chars    = cv_chars($v);
-    $n        = count($chars);
-    $distinct = count(array_unique($chars));
-
-    /* ---- the original estimate, kept as an UPPER BOUND ---- */
-    $t = []; $u = [];
-    foreach (preg_split('/[^A-Za-z0-9]+/', $v) as $p)
-        if (strlen($p) >= 3 && preg_match('/^[A-Za-z]+$/', $p)) { $t[] = $p; $u[strtolower($p)] = 1; }
-    if (count($t) >= 3) {
-        // word branch: unchanged. 11 bits per DISTINCT word already assumes a small list, and this
-        // is what keeps the app's own 7-word generator (~84 bits) passing its own floor.
-        $cb = count($u) * 1100;
-        if (preg_match('/[A-Z]/', $v))           $cb += 200;
-        if (preg_match('/[0-9]/', $v))           $cb += 300;
-        if (preg_match('/[^A-Za-z0-9 \-]/', $v)) $cb += 400;
-    } else {
-        $cb = min($n, 2 * $distinct) * cv_per_char($v);
-    }
-
-    /* ---- and the structural ceiling ---- */
-    $cap = cv_kw_cap($v);
-    return (int)round(min($cb, $cap) / 100);
-}
 // 2026-09-08 (internal audit F1): the browser-side twin of cv_entropy(), returned as text so
 //   that BOTH pages that show a strength meter emit the SAME code. They used not to: the main
 //   page printed it as raw output while render_redeem() built its own copy called rEnt() inside
@@ -920,20 +822,7 @@ CVJS;
 
 
 
-// 24 symbols from a 32-character alphabet with no I and no O, so nothing is mistaken
-// for 1 or 0 when read aloud or copied by hand: 24 * 5 = ~120 bits.
-function invite_alphabet() { return 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; }
-function invite_new_code() {
-    $a = invite_alphabet(); $o = '';
-    for ($i = 0; $i < 24; $i++) $o .= $a[random_int(0, 31)];
-    return $o;
-}
 function invite_fmt($c)   { return trim(chunk_split($c, 4, ' ')); }
-function invite_norm($s)  { return preg_replace('/[^A-Z0-9]/', '', strtoupper((string)$s)); }
-function invite_shape_ok($c) { return strlen($c) === 24 && strspn($c, invite_alphabet()) === 24; }
-// Only the HMAC is stored, never the code itself - so a database leak cannot yield a
-// working invite, and the code truly cannot be shown twice.
-function invite_hash($c)  { return hash_hmac('sha256', $c, APP_KEY, true); }
 
 // Who can open this vault. Labels are APP_KEY-encrypted at rest.
 function vault_keyslots($con, $vid) {
@@ -1178,7 +1067,8 @@ function render_help() {
   <summary><span class="qn">03</span><span>Your seed phrase &mdash; the 24 words</span><svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></summary>
   <div class="qa-body">
     <p>A BIP39 recovery phrase drawn from a fixed 2,048-word list. <b>24 words = 256 bits</b> of entropy; <b>12 words = 128 bits</b>, which is still far beyond brute force. Coldvault accepts every standard length &mdash; 12, 15, 18, 21 or 24 for BIP39, and 20 or 33 for the Shamir-style shares (SLIP-39) that some hardware wallets produce &mdash; so store whatever your wallet actually gave you rather than padding it. This <i>is</i> your wallet &mdash; anyone with the words (plus your passphrase, if you use one) can spend your coins.</p>
-    <p><b>Coldvault never generates your seed and never keeps it in the clear.</b> You bring your existing phrase; it is encrypted on the server before it reaches the database, and it is wiped from the screen when you leave.</p>
+    <!-- 2026-12-07 (PQ 3f): encryption now happens in the browser, not on the server -->
+    <p><b>Coldvault never generates your seed and never keeps it in the clear.</b> You bring your existing phrase; it is encrypted <b>in your browser</b> before anything is sent, so the server only ever receives and stores ciphertext, and it is wiped from the screen when you leave.</p>
     <p>The weak-wallet stories you may have read (for example &ldquo;Milk Sad&rdquo;) were about wallets that <i>generated</i> seeds with too little randomness, making them crackable. Coldvault does not generate seeds, so that whole class of bug does not apply here.</p>
   </div>
 </details>
@@ -1205,9 +1095,10 @@ function render_help() {
   <summary><span class="qn">06</span><span>What &ldquo;zero-trace&rdquo; means</span><svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></summary>
   <div class="qa-body">
     <p>Coldvault deliberately keeps as little as possible:</p>
-    <p>&bull; Your <b>keyword</b> is used once in memory to derive the key, then discarded &mdash; never stored, never logged.<br>
+    <!-- 2026-12-07 (PQ 3f): keyword and seed now never leave the browser -->
+    <p>&bull; Your <b>keyword never leaves your browser.</b> It derives the key there and is then discarded; the server only receives a one-way proof of it, never the keyword itself &mdash; so there is nothing to store or log.<br>
     &bull; Only <b>ciphertext</b> reaches the database; your seed never appears in a database query or log.<br>
-    &bull; Keyword and seed are sent by <b>POST</b>, never in the URL, so they do not land in browser history or server access logs.<br>
+    &bull; Your keyword and seed are <b>never sent at all</b> &mdash; only encrypted data and that one-way proof travel, and never in the URL. Even a recording of the connection decrypted years from now (for example by a future quantum computer) would hold nothing a copy of the database does not.<br>
     &bull; Pages are served <span class="m">no-store</span>, so the browser will not cache them, and fields are wiped when you leave or switch tabs.</p>
   </div>
 </details>
@@ -1501,11 +1392,26 @@ mysqli_query($con, "DELETE FROM vault_invite WHERE used_at IS NULL AND expires_a
 
    Neither ever fully locks - one operation per interval always gets through. Charging happens
    BEFORE the work, not after, so a request killed part-way still paid for itself. */
-if ($action !== '' && (isset($_POST['keyword']) || isset($_POST['new_keyword']))) {
+// 2026-12-07 (PQ 3a): an `authkey` is a keyword guess in disguise, so it passes the same gate.
+// 2026-12-07 (PQ 3c): `new_authkey` too, so a browser-built create stays metered like `create` was.
+// 2026-12-07 (PQ 3d): and `lookup` (an invite code proof), so redeeming stays metered like `redeem` was.
+// 2026-12-07: `keyword` stays in the gate for the one-time transition route (unlock_upgrade); `new_keyword`
+//   is gone - no handler reads it any more.
+// 2026-12-07 (pre-push review): every browser flow is two gated steps (open-then-save, open-then-invite,
+//   fetch-then-join ...). Charging both made each operation cost two units, and once the budget was spent
+//   the one operation per interval went to the first step and the second was always refused. Now each
+//   flow is charged ONCE. Two steps skip the WORK budget only (the kw: budget still applies to both):
+//     unlock_open - reads, derives nothing server-side, and a wrong keyword on it is a counted kw: failure;
+//     redeem_v2   - needs a live invite that redeem_fetch already paid to find. redeem_fetch itself stays
+//                   charged: a wrong invite code is not a counted failure, so this budget is what meters
+//                   code guessing.
+//   unlock_upgrade (the transition route) DOES derive server-side, so it stays charged.
+if ($action !== '' && (isset($_POST['keyword']) || isset($_POST['authkey']) || isset($_POST['new_authkey']) || isset($_POST['lookup']))) {
     $__kwMsg = null; $__kwWait = 0;
+    $__kwFree = ($action === 'unlock_open' || $action === 'redeem_v2');
     if (($__kwWait = kw_fail_wait($con, $__uid)) > 0)
         $__kwMsg = 'Too many wrong keywords - wait '.$__kwWait.'s, then try again.';
-    elseif (($__kwWait = kw_work_wait($con, $__uid)) > 0)
+    elseif (!$__kwFree && ($__kwWait = kw_work_wait($con, $__uid)) > 0)
         $__kwMsg = 'Too many vault operations - wait '.$__kwWait.'s, then try again.';
     if ($__kwMsg !== null) {
         if (($_POST['ajax'] ?? '') === '1') {
@@ -1516,8 +1422,8 @@ if ($action !== '' && (isset($_POST['keyword']) || isset($_POST['new_keyword']))
         $_SESSION['cv_flash'] = $__kwMsg;
         header('Location: ' . APP_BASE); exit;
     }
-    kw_work_record($con, $__uid);
-    unset($__kwWait, $__kwMsg);
+    if (!$__kwFree) kw_work_record($con, $__uid);
+    unset($__kwWait, $__kwMsg, $__kwFree);
 }
 
 /* ===== 2026-09-06: opaque references -> row ids. ONE translation for every POST =====
@@ -1570,6 +1476,324 @@ if ($action === 'unlock_pick') {
     $activeTab = 'unlock';
     $pickedVault = (int)($_POST['vault_id'] ?? 0);
 }   // 2026-09-01: idle keep-alive (auth_is_logged_in already refreshed the session)
+
+/* ===== 2026-12-07 (PQ 3a): unlock WITHOUT the keyword ever reaching the server =====
+   unlock_params: salt + iteration count for the caller's own keyslot (neither is secret).
+   unlock_open:   the browser sends authkey = HMAC(PBKDF2(keyword), label). Only a matching
+                  verifier releases the wrapped keyslot and the ciphertext, so a stolen session
+                  still cannot take the vault away to guess offline: guessing stays online and is
+                  metered by the keyword gate above (it fires on `authkey`), and a miss is counted
+                  by kw_fail_record exactly like a wrong keyword.
+   A keyslot with no verifier yet (or a format-1 vault) answers enrolled=false, and the browser uses
+   the old `unlock` action ONE last time; that handler enrolls the slot. Both are JSON-only.
+   2026-12-07: that one-time route now lives in `unlock_upgrade` below and only exists while
+   LEGACY_UPGRADE_ROUTE is on (config.php; OFF by default). Every new keyslot is enrolled from birth,
+   so a fresh install never needs it. enrolled=false explains itself: old_format=true for a format-1
+   vault, upgrade_route=true when the server will accept the one-time upgrade. */
+if ($action === 'unlock_params' || $action === 'unlock_open') {
+    header('Content-Type: application/json');
+    $__uv = (int)($_POST['vault_id'] ?? 0);
+    $__ur = null;
+    foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] === $__uv) { $__ur = $r; break; }
+    if (!$__ur) { echo json_encode(['ok' => false, 'err' => 'Vault not found.']); exit; }
+    $__enr = ((int)$__ur['format'] === 2 && $__ur['k_ct'] !== null && $__ur['k_ver'] !== null);
+    if ($action === 'unlock_params') {
+        echo json_encode($__enr
+            ? ['ok' => true, 'enrolled' => true, 'iter' => (int)$__ur['k_iter'], 'salt' => base64_encode($__ur['k_salt'])]
+            : ['ok' => true, 'enrolled' => false, 'old_format' => ((int)$__ur['format'] === 1), 'upgrade_route' => (bool)LEGACY_UPGRADE_ROUTE]);   // 2026-12-07
+        exit;
+    }
+    if (!$__enr) { echo json_encode(['ok' => false, 'err' => 'This page has gone stale. Reload it and try again.']); exit; }
+    $__ak  = base64_decode((string)($_POST['authkey'] ?? ''), true);
+    $__ver = cv_verifier($__ak === false ? '' : $__ak);
+    if ($__ver === false || !hash_equals((string)$__ur['k_ver'], $__ver)) {
+        kw_fail_record($con, $__uid);
+        echo json_encode(['ok' => false, 'err' => 'That keyword does not open the vault you chose.']);
+        exit;
+    }
+    $__lu = mysqli_prepare($con, "UPDATE vault_keyslot SET last_used_at=NOW() WHERE vault_id=? AND user_id=?");
+    if ($__lu) { mysqli_stmt_bind_param($__lu, 'ii', $__uv, $__uid); mysqli_stmt_execute($__lu); }
+    $__shared = true;   // unknown -> the cautious advice, same rule as the unlock handler
+    $__sc = mysqli_prepare($con, "SELECT COUNT(*) FROM vault_keyslot WHERE vault_id=?");
+    if ($__sc) {
+        mysqli_stmt_bind_param($__sc, 'i', $__uv); mysqli_stmt_execute($__sc);
+        $__scr = mysqli_stmt_get_result($__sc); $__scn = $__scr ? mysqli_fetch_row($__scr) : null;
+        if ($__scn) $__shared = ((int)$__scn[0] > 1);
+    }
+    $b = 'base64_encode';
+    echo json_encode([
+        'ok'     => true,
+        'slot'   => ['nonce' => $b($__ur['k_nonce']), 'tag' => $b($__ur['k_tag']), 'ct' => $b($__ur['k_ct'])],
+        'body'   => ['nonce' => $b($__ur['nonce']),   'tag' => $b($__ur['tag']),   'ct' => $b($__ur['ciphertext'])],
+        'shared' => $__shared,
+    ]);
+    exit;
+}
+
+/* 2026-12-07: the one-time TRANSITION route (see the section above vault_try_open). Accepts the keyword
+   ONCE for a keyslot that has no verifier yet, or for a format-1 vault, enrolls it (upgrading format 1
+   to format 2 first), and answers only ok/error - the phrase is NEVER returned; the browser opens the
+   vault the normal keyword-free way afterwards. Metered by the keyword gate; a wrong keyword is counted.
+   Refuses outright unless LEGACY_UPGRADE_ROUTE is on. */
+if ($action === 'unlock_upgrade') {
+    header('Content-Type: application/json');
+    $__nope = function ($m) { echo json_encode(['ok' => false, 'err' => $m]); exit; };
+    if (!LEGACY_UPGRADE_ROUTE) $__nope('This server no longer accepts keywords. Ask its administrator about the one-time upgrade.');
+    $kw = (string)($_POST['keyword'] ?? '');
+    if ($kw === '') $__nope('Enter a keyword.');
+    $vid = (int)($_POST['vault_id'] ?? 0); $row = null;
+    foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] === $vid) { $row = $r; break; }
+    if (!$row) $__nope('Vault not found.');
+    if ((int)$row['format'] === 2 && $row['k_ver'] !== null) { echo json_encode(['ok' => true, 'msg' => '']); exit; }   // already enrolled
+    $open = vault_try_open($row, $kw);
+    if ($open === false) { kw_fail_record($con, $__uid); $kw = ''; $__nope('That keyword does not open the vault you chose.'); }
+    if ((int)$row['format'] === 1) {
+        if (!vault_upgrade_v2($con, $vid, $__uid, $kw, $open[0])) { $kw = ''; $__nope('Could not upgrade this vault; nothing was changed. Try again.'); }
+        $row = null;   // re-read: it is format 2 now, with a fresh (unenrolled) owner keyslot
+        foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] === $vid) { $row = $r; break; }
+    }
+    $open = null;
+    $ok = $row && vault_enroll_verifier($con, $row, $__uid, $kw);
+    $kw = '';
+    if (!$ok) $__nope('Could not finish the one-time upgrade. Try again.');
+    echo json_encode(['ok' => true, 'msg' => 'Done: from now on your keyword stays in this browser and is no longer sent to the server.']);
+    exit;
+}
+
+/* ===== 2026-12-07 (PQ 3b): save edits / change keyword WITHOUT the keyword or the phrase =====
+   kw_salts: salt + iterations of the caller's OTHER enrolled keyslots, so the browser can derive an
+             authkey for each under a NEW keyword and ask "does it also open one of these?" - the
+             old vault_keyword_collision() warning, without the server ever holding the keyword.
+             Same bound as before: more than COLLISION_CHECK_MAX other vaults -> skip the check.
+   save_v2:  authorised by the CURRENT keyword's authkey (a miss is a counted wrong keyword), then
+             vault_save_v2() writes what the browser encrypted. The collision answers arrive with a
+             keyword CHANGE only, so this is no more of an oracle than the old Edit path was. */
+if ($action === 'kw_salts') {
+    header('Content-Type: application/json');
+    $__kx = (int)($_POST['vault_id'] ?? 0); $__ko = [];
+    foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] !== $__kx) $__ko[] = $r;
+    $__out = [];
+    if (count($__ko) <= COLLISION_CHECK_MAX) {
+        foreach ($__ko as $r) {
+            if ((int)$r['format'] !== 2 || $r['k_ver'] === null) continue;   // unenrolled: cannot be compared
+            $__out[] = ['ref' => cv_ref($r['id'], 'vault'), 'iter' => (int)$r['k_iter'], 'salt' => base64_encode($r['k_salt'])];
+        }
+    }
+    echo json_encode(['ok' => true, 'slots' => $__out]);
+    exit;
+}
+if ($action === 'save_v2') {
+    header('Content-Type: application/json');
+    $__fail = function ($m) { echo json_encode(['ok' => false, 'err' => $m]); exit; };
+    $__d = function ($k, $n = null) { $v = base64_decode((string)($_POST[$k] ?? ''), true); return ($v === false || ($n !== null && strlen($v) !== $n)) ? false : $v; };
+    $__sv = (int)($_POST['vault_id'] ?? 0); $__sr = null;
+    foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] === $__sv) { $__sr = $r; break; }
+    if (!$__sr) $__fail('Vault not found.');
+    if ((int)$__sr['owner_id'] !== $__uid) $__fail('Read-only: only the owner of this vault can change what it contains.');
+    if ((int)$__sr['format'] !== 2 || $__sr['k_ver'] === null) $__fail('This page has gone stale. Reload it and try again.');
+    $__ov = cv_verifier((string)$__d('authkey', 32));
+    if ($__ov === false || !hash_equals((string)$__sr['k_ver'], $__ov)) { kw_fail_record($con, $__uid); $__fail('Wrong keyword — cannot update this vault.'); }
+    $__mode = (string)($_POST['mode'] ?? '');
+    $__body = ['nonce' => $__d('nonce', 12), 'tag' => $__d('tag', 16), 'ct' => $__d('ct', VAULT_PT_MAX)];
+    if (in_array(false, $__body, true)) $__fail('The encrypted data was not the right size. Nothing was changed.');
+    $__slot = null; $__nv = null;
+    if ($__mode !== 'body') {
+        $__slot = ['iter' => (int)($_POST['slot_iter'] ?? 0), 'salt' => $__d('slot_salt', 16), 'nonce' => $__d('slot_nonce', 12),
+                   'tag' => $__d('slot_tag', 16), 'ct' => $__d('slot_ct', 32)];
+        $__nv = cv_verifier((string)$__d('new_authkey', 32));
+        if ($__slot['iter'] !== VAULT_ITER || in_array(false, $__slot, true) || $__nv === false)
+            $__fail('The new keyword data was not the right shape. Nothing was changed.');
+    }
+    $__inv = 0;   // 2026-12-07 (pre-push review): pending invites a rotation cancelled
+    $__e = vault_save_v2($con, $__sr, $__uid, $__mode, $__body, $__slot, $__nv, $__ov, $__inv);
+    if ($__e !== null) $__fail($__e);
+    // rename: owner-only, unchanged logic from the update handler
+    $vname = trim((string)($_POST['vname'] ?? ''));
+    if ($vname === '' || preg_match('/^[\pL\pN ._\-]{1,40}$/u', $vname)) {
+        $nenc = ($vname !== '') ? ak_encrypt($vname, ak_ctx_name($__uid)) : null;
+        $un = mysqli_prepare($con, "UPDATE vault SET name_enc=? WHERE id=? AND user_id=?");
+        if ($un) { mysqli_stmt_bind_param($un, 'sii', $nenc, $__sv, $__uid); mysqli_stmt_execute($un); }
+    }
+    // duplicate-keyword note: compare the browser's authkeys for the NEW keyword against verifiers
+    // 2026-12-07 (PQ 3c): moved into cv_collisions() so create_v2 shares it - same logic.
+    $__clash = ($__slot !== null)
+        ? cv_collisions($con, $__uid, $__sv, (array)($_POST['collide_v'] ?? []), (array)($_POST['collide_a'] ?? []))
+        : 0;
+    // same wording as the update handler - plain language, no internal names
+    $msg = 'Vault updated.'
+         . ($__mode === 'body' ? '' : ($__mode === 'rotate'
+            ? ' Keyword changed - the old one no longer opens this vault, even for someone holding an old copy of it.'
+            : ' Keyword changed for you, and everyone else with access keeps theirs. Note: the old keyword still opens this vault for anyone holding an older copy of it. To retire it completely, remove the other people from this vault - that replaces the key - then invite them back.'))
+         . ($__inv > 0 ? ' Your pending invites for this vault were cancelled, because they carried the old key - create new ones if you still need them.' : '')   // 2026-12-07 (pre-push review)
+         . ($__clash > 0 ? ' Note: that keyword also opens another of your vaults - if it were ever exposed, both would be.' : '');
+    echo json_encode(['ok' => true, 'msg' => $msg]);
+    exit;
+}
+
+/* ===== 2026-12-07 (PQ 3c): create a vault WITHOUT the keyword or the phrase =====
+   The browser sends a finished format-2 vault: padded ciphertext, the owner keyslot and the
+   authkey for its verifier. The server checks shapes (it can no longer check the words or the
+   keyword's strength - the browser does), the name, the cap, then vault_create_v2(). The result
+   is carried to the reloaded page as the usual one-shot message. Metered by the keyword gate
+   (it fires on `new_authkey`), as `create` was through its `keyword` field. */
+if ($action === 'create_v2') {
+    header('Content-Type: application/json');
+    $__fail = function ($m) { echo json_encode(['ok' => false, 'err' => $m]); exit; };
+    $__d = function ($k, $n = null) { $v = base64_decode((string)($_POST[$k] ?? ''), true); return ($v === false || ($n !== null && strlen($v) !== $n)) ? false : $v; };
+    $vname = trim((string)($_POST['vname'] ?? ''));
+    if ($vname !== '' && !preg_match('/^[\pL\pN ._\-]{1,40}$/u', $vname)) $__fail('Vault name: up to 40 letters, numbers, spaces, dots, dashes.');
+    if (vault_count_for($con, $__uid) >= MAX_VAULTS_PER_ACCOUNT)
+        $__fail('You have reached the maximum of '.MAX_VAULTS_PER_ACCOUNT.' vaults for one account.');
+    $__body = ['nonce' => $__d('nonce', 12), 'tag' => $__d('tag', 16), 'ct' => $__d('ct', VAULT_PT_MAX)];
+    if (in_array(false, $__body, true)) $__fail('The encrypted data was not the right size. Nothing was stored.');
+    $__slot = ['iter' => (int)($_POST['slot_iter'] ?? 0), 'salt' => $__d('slot_salt', 16), 'nonce' => $__d('slot_nonce', 12),
+               'tag' => $__d('slot_tag', 16), 'ct' => $__d('slot_ct', 32)];
+    $__nv = cv_verifier((string)$__d('new_authkey', 32));
+    if ($__slot['iter'] !== VAULT_ITER || in_array(false, $__slot, true) || $__nv === false)
+        $__fail('The keyword data was not the right shape. Nothing was stored.');
+    $nenc = ($vname !== '') ? ak_encrypt($vname, ak_ctx_name($__uid)) : null;
+    [$__nid, $__e] = vault_create_v2($con, $__uid, $__body, $__slot, $__nv, $nenc);
+    if ($__e !== null) $__fail($__e);
+    $__clash = cv_collisions($con, $__uid, $__nid, (array)($_POST['collide_v'] ?? []), (array)($_POST['collide_a'] ?? []));
+    // same wording as the create handler
+    $_SESSION['cv_flash'] = 'Vault ' . ($vname !== '' ? '"' . $vname . '" ' : '') . 'encrypted and stored.'
+        . ($__clash > 0 ? ' Note: that keyword also opens another of your vaults - if it were ever exposed, both would be.' : '');
+    echo json_encode(['ok' => true]);
+    exit;
+}
+
+/* ===== 2026-12-07 (PQ 3d): invites WITHOUT the code or any keyword reaching the server =====
+   invite_create_v2: owner proves the keyword with an authkey (a miss counts) and the authenticator
+                     step-up exactly as before; the browser made the code, wrapped the data key under
+                     it and sends only the lookup token. The browser shows the code itself.
+   redeem_fetch:     the invitee sends the lookup token; same checks and wording as the redeem
+                     handler; returns the wrapped key and the vault ciphertext so the browser can
+                     unwrap with the code and PROVE it has this vault's key before joining.
+   redeem_v2:        stores the invitee's browser-built keyslot with its verifier (vault_redeem_v2).
+   All three are metered by the keyword gate (authkey / lookup / new_authkey). */
+$__b64 = function ($k, $n = null) { $v = base64_decode((string)($_POST[$k] ?? ''), true); return ($v === false || ($n !== null && strlen($v) !== $n)) ? false : $v; };
+$__jfail = function ($m) { echo json_encode(['ok' => false, 'err' => $m]); exit; };
+if ($action === 'invite_create_v2') {
+    header('Content-Type: application/json');
+    $vid   = (int)($_POST['vault_id'] ?? 0);
+    $label = trim((string)($_POST['label'] ?? ''));
+    if ($label === '')                                 $__jfail('Give the invite a label, so you remember who it was for.');
+    if (!preg_match('/^[\pL\pN ._-]{1,32}$/u', $label)) $__jfail('Label: up to 32 letters, numbers, spaces, dots or dashes.');
+    if (!vault_is_owner($con, $vid, $__uid))           $__jfail('Only the owner of this vault can invite people to it.');
+    $e = auth_stepup_check($con, $__uid, (string)($_POST['stepup'] ?? ''));
+    if ($e !== '')                                     $__jfail($e);
+    $row = null;
+    foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] === $vid) { $row = $r; break; }
+    if (!$row)                                         $__jfail('Vault not found.');
+    if ((int)$row['format'] !== 2 || $row['k_ver'] === null) $__jfail('This page has gone stale. Reload it and try again.');
+    $ov = cv_verifier((string)$__b64('authkey', 32));
+    if ($ov === false || !hash_equals((string)$row['k_ver'], $ov)) { kw_fail_record($con, $__uid); $__jfail('Wrong keyword - no invite was created.'); }
+    $wrap = ['iter' => (int)($_POST['inv_iter'] ?? 0), 'salt' => $__b64('inv_salt', 16), 'nonce' => $__b64('inv_nonce', 12),
+             'tag' => $__b64('inv_tag', 16), 'ct' => $__b64('inv_ct', 32)];
+    $lk = $__b64('lookup', 32);
+    if ($wrap['iter'] !== VAULT_ITER || in_array(false, $wrap, true) || $lk === false) $__jfail('The invite data was not the right shape. No invite was created.');
+    $e = vault_invite_create_v2($con, $row, $__uid, $lk, $label, $wrap);
+    if ($e !== null) $__jfail($e);
+    echo json_encode(['ok' => true]);
+    exit;
+}
+if ($action === 'redeem_fetch' || $action === 'redeem_v2') {
+    header('Content-Type: application/json');
+    $lk = $__b64('lookup', 32);
+    if ($lk === false) $__jfail('That code is not the right shape - 24 letters and digits. Check for a typo.');
+    if ($action === 'redeem_fetch') {
+        [$inv, $e] = cv_invite_check($con, $lk, $__uid);
+        if ($inv === null) $__jfail($e);
+        $vs = mysqli_prepare($con, "SELECT nonce, tag, ciphertext, format FROM vault WHERE id=?");
+        $vr = null;
+        if ($vs) { $vi = (int)$inv['vault_id']; mysqli_stmt_bind_param($vs, 'i', $vi); mysqli_stmt_execute($vs); $x = mysqli_stmt_get_result($vs); $vr = $x ? mysqli_fetch_row($x) : null; }
+        if (!$vr || (int)$vr[3] !== 2) $__jfail('That invite is no longer usable. Ask for a new one.');
+        $b = 'base64_encode';
+        echo json_encode(['ok' => true,
+            'inv'  => ['iter' => (int)$inv['iterations'], 'salt' => $b($inv['salt']), 'nonce' => $b($inv['nonce']), 'tag' => $b($inv['tag']), 'ct' => $b($inv['wrapped_dek'])],
+            'body' => ['nonce' => $b($vr[0]), 'tag' => $b($vr[1]), 'ct' => $b($vr[2])]]);
+        exit;
+    }
+    $slot = ['iter' => (int)($_POST['slot_iter'] ?? 0), 'salt' => $__b64('slot_salt', 16), 'nonce' => $__b64('slot_nonce', 12),
+             'tag' => $__b64('slot_tag', 16), 'ct' => $__b64('slot_ct', 32)];
+    $nv = cv_verifier((string)$__b64('new_authkey', 32));
+    if ($slot['iter'] !== VAULT_ITER || in_array(false, $slot, true) || $nv === false) $__jfail('The keyword data was not the right shape. Nothing was changed.');
+    [$vid, $e] = vault_redeem_v2($con, $__uid, $lk, $slot, $nv);
+    if ($e !== null) $__jfail($e);
+    $__clash = cv_collisions($con, $__uid, $vid, (array)($_POST['collide_v'] ?? []), (array)($_POST['collide_a'] ?? []));
+    // same wording as the redeem handler
+    $_SESSION['cv_flash'] = 'You are in. Enter the keyword you just chose to open the vault.'
+        . ($__clash > 0 ? ' Note: that keyword also opens another of your vaults - if it were ever exposed, both would be.' : '');
+    echo json_encode(['ok' => true]);
+    exit;
+}
+
+/* ===== 2026-12-07 (PQ 3e): rekey / revoke / transfer WITHOUT any keyword reaching the server =====
+   Each keeps its old handler's checks, order and wording; the keyword proof is the authkey (a miss
+   is a counted wrong keyword) and the authenticator step-up is unchanged where it existed.
+   rekey_v2:    a GUEST re-wraps their own keyslot (vault_rewrap_slot_v2). Owners use Edit.
+   revoke_v2:   the owner rotates the data key and every other holder is removed (vault_revoke_v2).
+   transfer_v2: no cryptography changes - the authkey replaces the keyword as proof, then the
+                existing vault_transfer_owner(). All three answer JSON; success goes to the flash. */
+$__slot_in = function () use ($__b64) {
+    $s = ['iter' => (int)($_POST['slot_iter'] ?? 0), 'salt' => $__b64('slot_salt', 16), 'nonce' => $__b64('slot_nonce', 12),
+          'tag' => $__b64('slot_tag', 16), 'ct' => $__b64('slot_ct', 32)];
+    return ($s['iter'] !== VAULT_ITER || in_array(false, $s, true)) ? false : $s;
+};
+if ($action === 'rekey_v2' || $action === 'revoke_v2' || $action === 'transfer_v2') {
+    header('Content-Type: application/json');
+    $vid = (int)($_POST['vault_id'] ?? 0); $row = null;
+    foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] === $vid) { $row = $r; break; }
+    $__authok = function () use ($con, $__uid, &$row, $__b64) {
+        if ((int)$row['format'] !== 2 || $row['k_ver'] === null) return null;    // not enrolled: page is stale
+        $ov = cv_verifier((string)$__b64('authkey', 32));
+        if ($ov === false || !hash_equals((string)$row['k_ver'], $ov)) { kw_fail_record($con, $__uid); return false; }
+        return $ov;
+    };
+    $__stale = 'This page has gone stale. Reload it and try again.';
+    if ($action === 'rekey_v2') {
+        if (!$row) $__jfail('Vault not found.');
+        if ((int)$row['owner_id'] === $__uid) $__jfail('You own this vault - use Edit to change its keyword, which also retires the old one.');
+        $ov = $__authok(); if ($ov === null) $__jfail($__stale); if ($ov === false) $__jfail('Wrong keyword - nothing was changed.');
+        $slot = $__slot_in(); $nv = cv_verifier((string)$__b64('new_authkey', 32));
+        if ($slot === false || $nv === false) $__jfail('The new keyword data was not the right shape. Nothing was changed.');
+        $e = vault_rewrap_slot_v2($con, $row, $__uid, $slot, $nv, $ov);
+        if ($e !== null) $__jfail($e);
+        $_SESSION['cv_flash'] = 'Your keyword for this vault has been changed. Your old one no longer opens it. Nobody else was affected.';
+    } elseif ($action === 'revoke_v2') {
+        if (!$row)                            $__jfail('That vault does not exist, or you cannot open it.');
+        if ((int)$row['owner_id'] !== $__uid) $__jfail('Only the owner of this vault can remove access.');
+        $kid = (int)($_POST['keyslot_id'] ?? 0); $slots = vault_keyslots($con, $vid); $target = null;
+        foreach ($slots as $k) if ((int)$k['id'] === $kid) $target = $k;
+        if (!$target)                             $__jfail('That access has already been removed.');
+        if ((int)$target['user_id'] === $__uid)   $__jfail('You cannot remove your own access - that would leave the vault with no way in.');
+        $e = auth_stepup_check($con, $__uid, (string)($_POST['stepup'] ?? ''));
+        if ($e !== '') $__jfail($e);
+        $ov = $__authok(); if ($ov === null) $__jfail($__stale); if ($ov === false) $__jfail('Wrong keyword - nothing was changed.');
+        $body = ['nonce' => $__b64('nonce', 12), 'tag' => $__b64('tag', 16), 'ct' => $__b64('ct', VAULT_PT_MAX)];
+        $slot = $__slot_in(); $nv = cv_verifier((string)$__b64('new_authkey', 32));
+        if (in_array(false, $body, true) || $slot === false || $nv === false) $__jfail('The new key data was not the right shape. Nothing was changed.');
+        $dropped = 0;
+        foreach ($slots as $k) if ((int)$k['user_id'] !== $__uid && (int)$k['id'] !== $kid) $dropped++;
+        $e = vault_revoke_v2($con, $row, $__uid, $body, $slot, $nv, $ov);
+        if ($e !== null) $__jfail($e);
+        $_SESSION['cv_flash'] = 'Access removed and the vault re-keyed under a new key. Your keyword is unchanged.'
+            . ($dropped > 0 ? ' '.$dropped.' other '.($dropped===1?'person needs':'people need').' a fresh invite.' : '');
+    } else {
+        if (!$row)                            $__jfail('That vault does not exist, or you cannot open it.');
+        if ((int)$row['owner_id'] !== $__uid) $__jfail('Only the owner of this vault can transfer it.');
+        $nw = (int)($_POST['new_owner'] ?? 0);
+        if ($nw <= 0) $__jfail('Choose who should become the owner.');
+        $ov = $__authok(); if ($ov === null) $__jfail($__stale); if ($ov === false) $__jfail('Wrong keyword - nothing was changed.');
+        $e = auth_stepup_check($con, $__uid, (string)($_POST['stepup'] ?? ''));
+        if ($e !== '') $__jfail($e);
+        $e2 = vault_transfer_owner($con, $row, $__uid, $nw);
+        if ($e2 !== null) $__jfail($e2);
+        $_SESSION['cv_flash'] = 'Ownership transferred. You can still open and read this vault with your keyword, but you can no longer change it, invite, or remove anyone.';
+    }
+    echo json_encode(['ok' => true]);
+    exit;
+}
 
 /* ===== 2026-09-01: account security — step-up gated re-pairing + backup code regeneration ===== */
 if ($action === 'sec_rekey_start') {
@@ -1648,7 +1872,8 @@ function render_transfer_form($con, $vid, $actorUid, $err = null) {
       . '<li><svg viewBox="0 0 24 24" stroke-width="1.8"><path d="M12 8v5M12 16.5v.5"/><circle cx="12" cy="12" r="9"/></svg><span style="color:var(--amber)"><b>You cannot undo this.</b> Only the new owner can hand it back.</span></li>';
     if ($pending) $inner .= '<li><svg viewBox="0 0 24 24" stroke-width="1.8"><path d="M12 8v5M12 16.5v.5"/><circle cx="12" cy="12" r="9"/></svg><span>'.count($pending).' unused invite '.(count($pending)===1?'code':'codes').' you issued will stop working.</span></li>';
     $inner .= '</ul></div>'
-      . '<form method="POST" action="" autocomplete="off" style="margin-top:16px">'
+      . '<div id="pqmsg" style="display:none;margin-top:14px"></div>'   // 2026-12-07 (PQ 3e): in-browser errors
+      . '<form method="POST" action="" autocomplete="off" style="margin-top:16px" id="tfForm">'
       . '<input type="hidden" name="action" value="transfer_confirm">'
       . cv_csrf_field()
       . '<input type="hidden" name="vault_id" value="'.cv_ref($vid, 'vault').'">'
@@ -1659,8 +1884,38 @@ function render_transfer_form($con, $vid, $actorUid, $err = null) {
       . '<label class="fl" for="tfs">Authenticator code</label>'
       . '<div class="field"><input id="tfs" name="stepup" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code or backup code" autocorrect="off" autocapitalize="characters" spellcheck="false"></div>'
       . '<div class="hint">Nothing on this page is on a timer.</div>'
-      . '<div class="row" style="margin-top:18px"><button class="btn btn-primary" type="submit" data-busytext="Transferring&hellip;"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg> Transfer ownership</button>'
+      . '<div class="row" style="margin-top:18px"><button class="btn btn-primary" type="submit" disabled data-busytext="Transferring&hellip;"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg> Transfer ownership</button>'
       . '<a class="btn btn-ghost" href="'.APP_BASE.'">Cancel</a></div></form>';
+    /* 2026-12-07 (PQ 3e): transfer HERE. Nothing is re-encrypted; the browser only turns the keyword into
+       its authkey, which is sent with the step-up code instead of the keyword. Not enrolled yet -> the
+       form posts the old way, once. */
+    $js = <<<'JS'
+(function(){
+  var f=document.getElementById("tfForm");if(!f)return;f.querySelector("button[type=submit]").disabled=false;var C=window.CVCrypto,E=function(n){return f.elements[n];};   // 2026-12-07 (PQ 3f): submit button is rendered disabled; this script enables it (JS-only)
+  function msg(t){var m=document.getElementById("pqmsg");m.className="banner bad";m.textContent=t;m.style.display="flex";}
+  function post(o){var b=new URLSearchParams({cvt:E("cvt").value,vault_id:E("vault_id").value,ajax:"1"});for(var k in o)b.set(k,o[k]);
+    return fetch("",{method:"POST",body:b,cache:"no-store"}).then(function(r){return r.json();});}
+  f.addEventListener("submit",function(e){
+    e.preventDefault();if(f.dataset.cvbusy)return;   // 2026-12-07 (PQ 3f): no old-way post any more
+    var nw=(E("new_owner")||{}).value||"",kw=E("keyword").value,su=E("stepup").value.trim();
+    if(!nw){msg("Choose who should become the owner.");return;}
+    if(!kw){msg("Enter your keyword to confirm.");return;}
+    if(!C||!window.crypto||!crypto.subtle){msg("This browser cannot encrypt locally. Use a current browser over HTTPS.");return;}
+    var btn=f.querySelector("button[type=submit]");f.dataset.cvbusy="1";if(window.cvBusy)cvBusy(btn,"Transferring…");
+    function fail(t){delete f.dataset.cvbusy;if(window.cvIdle)cvIdle(btn);msg(t||"Could not transfer ownership; nothing was changed.");}
+    (async function(){
+      var p=await post({action:"unlock_params"});if(!p||!p.ok){fail(p&&p.err);return;}
+      if(!p.enrolled){fail("This vault cannot be changed in the browser. Nothing was sent.");return;}   // 2026-12-07 (PQ 3f)
+      var keys=await C.slotKeys(kw,C.fromB64(p.salt),p.iter);if(!keys){fail("This page has gone stale. Reload it and try again - nothing was changed.");return;}   // 2026-12-07 (pre-push review): checked, not a "Network error"
+      keys.kek.fill(0);E("keyword").value="";kw="";
+      var j=await post({action:"transfer_v2",new_owner:nw,authkey:C.toB64(keys.authkey),stepup:su});
+      if(!j||!j.ok){fail(j&&j.err);return;}
+      E("stepup").value="";location.href=HOME;
+    })().catch(function(){fail("Network error - nothing was changed. Try again.");});
+  });
+})();
+JS;
+    $inner .= '<script src="'.APP_BASE.'cvcrypto.js"></script><script nonce="'.CSP_NONCE.'">var ITER='.(int)VAULT_ITER.',HOME='.json_encode(APP_BASE).';'.$js.'</script>';
     auth_shell('transfer ownership', $inner);
 }
 
@@ -1695,7 +1950,8 @@ function render_revoke_form($con, $vid, $targetId, $actorUid, $err = null) {
     }
     $inner .= '</ul></div>'
       . '<div class="warn" style="margin-top:14px"><b>This cannot undo what they have already seen.</b> If they ever opened this vault, they have your seed phrase and removing access does not take it back. If that is a concern, move the funds to a new wallet.</div>'
-      . '<form method="POST" action="" autocomplete="off" style="margin-top:16px">'
+      . '<div id="pqmsg" style="display:none;margin-top:14px"></div>'   // 2026-12-07 (PQ 3e): in-browser errors
+      . '<form method="POST" action="" autocomplete="off" style="margin-top:16px" id="rvForm">'
       . '<input type="hidden" name="action" value="revoke_confirm">'
       . cv_csrf_field()
       . '<input type="hidden" name="vault_id" value="'.cv_ref($vid, 'vault').'">'
@@ -1706,8 +1962,52 @@ function render_revoke_form($con, $vid, $targetId, $actorUid, $err = null) {
       . '<label class="fl" for="rvs">Authenticator code</label>'
       . '<div class="field"><input id="rvs" name="stepup" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code or backup code" autocorrect="off" autocapitalize="characters" spellcheck="false"></div>'
       . '<div class="hint">Nothing on this page is on a timer. Take as long as you need.</div>'
-      . '<div class="row" style="margin-top:18px"><button class="btn btn-primary" type="submit" data-busytext="Removing&hellip;"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg> Remove access &amp; re-key</button>'
+      . '<div class="row" style="margin-top:18px"><button class="btn btn-primary" type="submit" disabled data-busytext="Removing&hellip;"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg> Remove access &amp; re-key</button>'
       . '<a class="btn btn-ghost" href="'.APP_BASE.'">Cancel</a></div></form>';
+    /* 2026-12-07 (PQ 3e): remove access HERE. The owner's keyword is proved with an authkey, the phrase
+       decrypted in the browser, re-encrypted under a NEW data key, and the owner's keyslot re-wrapped
+       (same keyword, new salt). Only ciphertext, the new keyslot and keyword proofs are sent. Not
+       enrolled yet -> the form posts the old way, once. */
+    $js = <<<'JS'
+(function(){
+  var f=document.getElementById("rvForm");if(!f)return;f.querySelector("button[type=submit]").disabled=false;var C=window.CVCrypto,E=function(n){return f.elements[n];};   // 2026-12-07 (PQ 3f): submit button is rendered disabled; this script enables it (JS-only)
+  function msg(t){var m=document.getElementById("pqmsg");m.className="banner bad";m.textContent=t;m.style.display="flex";}
+  function post(o){var b=new URLSearchParams({cvt:E("cvt").value,vault_id:E("vault_id").value,ajax:"1"});for(var k in o)b.set(k,o[k]);
+    return fetch("",{method:"POST",body:b,cache:"no-store"}).then(function(r){return r.json();});}
+  function rec(r){return{nonce:C.fromB64(r.nonce),tag:C.fromB64(r.tag),ct:C.fromB64(r.ct)};}
+  function eq(a,b){return a&&b&&a.length===b.length&&a.every(function(x,i){return x===b[i];});}
+  f.addEventListener("submit",function(e){
+    e.preventDefault();if(f.dataset.cvbusy)return;   // 2026-12-07 (PQ 3f): no old-way post any more
+    var kw=E("keyword").value,su=E("stepup").value.trim();
+    if(!kw){msg("Enter your keyword to confirm.");return;}
+    if(!C||!window.crypto||!crypto.subtle){msg("This browser cannot encrypt locally. Use a current browser over HTTPS.");return;}
+    var btn=f.querySelector("button[type=submit]");f.dataset.cvbusy="1";if(window.cvBusy)cvBusy(btn,"Removing…");
+    function fail(t){delete f.dataset.cvbusy;if(window.cvIdle)cvIdle(btn);msg(t||"Could not complete the removal; nothing was changed.");}
+    (async function(){
+      var p=await post({action:"unlock_params"});if(!p||!p.ok){fail(p&&p.err);return;}
+      if(!p.enrolled){fail("This vault cannot be changed in the browser. Nothing was sent.");return;}   // 2026-12-07 (PQ 3f)
+      var keys=await C.slotKeys(kw,C.fromB64(p.salt),p.iter);
+      if(!keys){fail("This page has gone stale. Reload it and try again - nothing was changed.");return;}   // 2026-12-07 (pre-push review)
+      var o=await post({action:"unlock_open",authkey:C.toB64(keys.authkey)});
+      if(!o||!o.ok){keys.kek.fill(0);fail((o&&o.err)||"Wrong keyword - nothing was changed.");return;}
+      var dek=await C.unwrapWithKek(rec(o.slot),keys.kek);keys.kek.fill(0);
+      var pt=dek?await C.decryptDek(rec(o.body),dek):null;if(dek)dek.fill(0);
+      if(pt===null){fail();return;}
+      var dek2=C.newDek(),b=await C.encryptDek(pt,dek2);
+      if(!b||await C.decryptDek(b,dek2)!==pt){dek2.fill(0);fail("Self-check failed; nothing was changed.");return;}
+      var w=await C.wrap(dek2,kw,ITER),chk=w?await C.slotKeys(kw,w.salt,w.iter):null,back=chk?await C.unwrapWithKek(w,chk.kek):null;if(chk)chk.kek.fill(0);
+      if(!w||!eq(back,dek2)||!eq(chk.authkey,w.authkey)){dek2.fill(0);fail("Self-check failed; nothing was changed.");return;}
+      dek2.fill(0);pt=null;E("keyword").value="";kw="";
+      var j=await post({action:"revoke_v2",keyslot_id:E("keyslot_id").value,authkey:C.toB64(keys.authkey),stepup:su,
+        nonce:C.toB64(b.nonce),tag:C.toB64(b.tag),ct:C.toB64(b.ct),slot_iter:String(w.iter),slot_salt:C.toB64(w.salt),
+        slot_nonce:C.toB64(w.nonce),slot_tag:C.toB64(w.tag),slot_ct:C.toB64(w.ct),new_authkey:C.toB64(w.authkey)});
+      if(!j||!j.ok){fail(j&&j.err);return;}
+      E("stepup").value="";location.href=HOME;
+    })().catch(function(){fail("Network error - nothing was changed. Try again.");});
+  });
+})();
+JS;
+    $inner .= '<script src="'.APP_BASE.'cvcrypto.js"></script><script nonce="'.CSP_NONCE.'">var ITER='.(int)VAULT_ITER.',HOME='.json_encode(APP_BASE).';'.$js.'</script>';
     auth_shell('remove access', $inner);
 }
 
@@ -1772,7 +2072,8 @@ function render_invite_form($vid, $label = '', $err = null) {
       . '<p class="lead">They will get their <b>own</b> keyword &mdash; you never learn theirs, they never learn yours. Anyone you invite can open this vault <b>immediately</b> and read the seed phrase.'
       . '<a class="help-more" href="'.APP_BASE.'help/#s11" target="_blank" rel="noopener">Full explanation &rarr;</a></p>'
       . sec_banner($err, null)
-      . '<form method="POST" action="" autocomplete="off">'
+      . '<div id="ivmsg" style="display:none"></div>'   // 2026-12-07 (PQ 3d): in-browser invite errors
+      . '<form method="POST" action="" autocomplete="off" id="ivForm">'
       . '<input type="hidden" name="action" value="invite_create">'
       . cv_csrf_field()
       . '<input type="hidden" name="vault_id" value="'.cv_ref($vid, 'vault').'">'
@@ -1784,8 +2085,51 @@ function render_invite_form($vid, $label = '', $err = null) {
       . '<label class="fl" for="ivs">Authenticator code</label>'
       . '<div class="field"><input id="ivs" name="stepup" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code or backup code" autocorrect="off" autocapitalize="characters" spellcheck="false"></div>'
       . '<div class="warn">Take your time &mdash; <b>nothing on this page is on a timer</b>. Go and fetch the code off your phone. If you signed in with a code moments ago, wait for the next one: each code works only once.</div>'
-      . '<div class="row" style="margin-top:18px"><button class="btn btn-primary" type="submit" data-busytext="Creating&hellip;"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg> Create invite code</button>'
+      . '<div class="row" style="margin-top:18px"><button class="btn btn-primary" type="submit" disabled data-busytext="Creating&hellip;"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg> Create invite code</button>'
       . '<a class="btn btn-ghost" href="'.APP_BASE.'">Cancel</a></div></form>';
+    /* 2026-12-07 (PQ 3d): the invite is made HERE. The browser proves the owner's keyword with an
+       authkey, unwraps the data key, generates the 24-character code, wraps the key under it and sends
+       only the lookup token - then shows the code itself in the panel below (same page as
+       render_invite_code). The code never reaches the server. A keyslot that is not enrolled yet
+       falls back to posting this form the old way, once. */
+    $inner .= '<div id="ivdone" style="display:none">' . invite_code_inner('', '') . '</div>'
+      . '<script src="'.APP_BASE.'cvcrypto.js"></script>'
+      . '<script nonce="'.CSP_NONCE.'">(function(){'
+      . 'var f=document.getElementById("ivForm");if(!f)return;f.querySelector("button[type=submit]").disabled=false;var C=window.CVCrypto,ITER='.(int)VAULT_ITER.',E=function(n){return f.elements[n];};'   // 2026-12-07 (PQ 3f): submit button is rendered disabled; this script enables it (JS-only)
+      . 'function msg(t){var m=document.getElementById("ivmsg");m.className="banner bad";m.textContent=t;m.style.display="flex";}'
+      . 'function post(o){var b=new URLSearchParams({cvt:E("cvt").value,vault_id:E("vault_id").value,ajax:"1"});for(var k in o)b.set(k,o[k]);'
+      .   'return fetch("",{method:"POST",body:b,cache:"no-store"}).then(function(r){return r.json();});}'
+      . 'function rec(r){return{nonce:C.fromB64(r.nonce),tag:C.fromB64(r.tag),ct:C.fromB64(r.ct)};}'
+      . 'function eq(a,b){return a&&b&&a.length===b.length&&a.every(function(x,i){return x===b[i];});}'
+      . 'f.addEventListener("submit",function(e){'
+      .   'e.preventDefault();if(f.dataset.cvbusy)return;'   // 2026-12-07 (PQ 3f): no old-way post any more
+      .   'var label=E("label").value.trim(),kw=E("keyword").value,su=E("stepup").value.trim();'
+      .   'if(!label){msg("Give the invite a label, so you remember who it was for.");return;}'
+      .   'if(!kw){msg("Enter your keyword to create an invite.");return;}'
+      .   'if(!C||!window.crypto||!crypto.subtle){msg("This browser cannot encrypt locally. Use a current browser over HTTPS.");return;}'
+      .   'var btn=f.querySelector("button[type=submit]");f.dataset.cvbusy="1";if(window.cvBusy)cvBusy(btn,"Creating…");'
+      .   'function fail(t){delete f.dataset.cvbusy;if(window.cvIdle)cvIdle(btn);msg(t||"Could not create the invite.");}'
+      .   '(async function(){'
+      .     'var p=await post({action:"unlock_params"});if(!p||!p.ok){fail(p&&p.err);return;}'
+      .     'if(!p.enrolled){fail("This vault cannot be changed in the browser. Nothing was sent.");return;}'   // 2026-12-07 (PQ 3f)
+      .     'var keys=await C.slotKeys(kw,C.fromB64(p.salt),p.iter);if(!keys){fail("This page has gone stale. Reload it and try again - no invite was created.");return;}'   // 2026-12-07 (pre-push review)
+      .     'E("keyword").value="";kw="";'
+      .     'var o=await post({action:"unlock_open",authkey:C.toB64(keys.authkey)});'
+      .     'if(!o||!o.ok){keys.kek.fill(0);fail((o&&o.err)||"Wrong keyword - no invite was created.");return;}'
+      .     'var dek=await C.unwrapWithKek(rec(o.slot),keys.kek);keys.kek.fill(0);if(!dek){fail();return;}'
+      .     'var code=C.newInviteCode(),w=await C.wrap(dek,code,ITER);'
+      .     'var chk=w?await C.slotKeys(code,w.salt,w.iter):null,back=chk?await C.unwrapWithKek(w,chk.kek):null;if(chk)chk.kek.fill(0);'
+      .     'if(!w||!eq(back,dek)){dek.fill(0);fail("Self-check failed; no invite was created.");return;}dek.fill(0);'
+      .     'var lk=await C.inviteLookup(code);'
+      .     'var j=await post({action:"invite_create_v2",authkey:C.toB64(keys.authkey),label:label,stepup:su,inv_iter:String(w.iter),'
+      .       'inv_salt:C.toB64(w.salt),inv_nonce:C.toB64(w.nonce),inv_tag:C.toB64(w.tag),inv_ct:C.toB64(w.ct),lookup:C.toB64(lk)});'
+      .     'if(!j||!j.ok){fail(j&&j.err);return;}'
+      .     'E("stepup").value="";document.getElementById("ivlabel").textContent=label;'
+      .     'document.getElementById("ivcode").textContent=code.match(/.{4}/g).join(" ");code="";'
+      .     'var pane=f.closest(".authpane");Array.prototype.forEach.call(pane.children,function(c){if(c.id!=="ivdone")c.style.display="none";});'
+      .     'document.getElementById("ivdone").style.display="";'
+      .   '})().catch(function(){fail("Network error - no invite was created. Try again.");});'
+      . '});})();</script>';
     auth_shell('invite someone', $inner);
 }
 
@@ -1794,8 +2138,10 @@ function render_invite_form($vid, $label = '', $err = null) {
 //   so the code could vanish before it was written down, and it can never be shown
 //   again. Same one-shot handling as the backup-codes screen: no timer, no auto-lock,
 //   and an explicit acknowledgement before leaving.
-function render_invite_code($code, $label) {
-    $inner = '<h2 class="at">Invite code for &ldquo;'.h($label).'&rdquo;</h2>'
+// 2026-12-07 (PQ 3d): markup moved into invite_code_inner() so the in-browser invite flow can show the
+//   identical page with a code the server never saw (the label now sits in a span the script fills).
+function invite_code_inner($code, $label) {
+    return '<h2 class="at">Invite code for &ldquo;<span id="ivlabel">'.h($label).'</span>&rdquo;</h2>'
       . '<p class="lead">Shown <b>once &mdash; right now</b>. Only a fingerprint of it is stored, so this page can never be shown again. Write it down or copy it before you leave; if you lose it, cancel the invite and create another.</p>'
       . '<div class="bcodes" style="grid-template-columns:1fr;margin:16px 0 10px"><div id="ivcode" style="font-size:18px;letter-spacing:3px">'.h(invite_fmt($code)).'</div></div>'
       . '<div class="row"><button class="btn btn-ghost" type="button" id="ivcopy" data-cv="ivCopy" style="padding:10px 16px;font-size:11px">Copy to clipboard</button></div>'
@@ -1805,7 +2151,6 @@ function render_invite_code($code, $label) {
       . 'function done(){b.textContent="Copied";setTimeout(function(){b.textContent="Copy to clipboard";},2500);}'
       . 'if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(function(){b.textContent="Copy failed - select it by hand";});}'
       . 'else{var r=document.createRange();r.selectNodeContents(document.getElementById("ivcode"));var sel=getSelection();sel.removeAllRanges();sel.addRange(r);b.textContent="Selected - press Cmd/Ctrl+C";}}</script>';
-    auth_shell('invite code', $inner);
 }
 
 function render_redeem($err = null, $msg = null, $code = '') {
@@ -1813,7 +2158,8 @@ function render_redeem($err = null, $msg = null, $code = '') {
     $inner = '<h2 class="at">Redeem an invite</h2>'
       . '<p class="lead">Someone has shared a vault with you. Enter the code they gave you and choose <b>your own</b> keyword &mdash; they never learn yours, and you never learn theirs.</p>'
       . sec_banner($err, $msg)
-      . '<form method="POST" action="" autocomplete="off"><input type="hidden" name="action" value="redeem">'
+      . '<div id="rdmsg" style="display:none"></div>'   // 2026-12-07 (PQ 3d): in-browser redeem errors
+      . '<form method="POST" action="" autocomplete="off" id="rdForm"><input type="hidden" name="action" value="redeem">'
       . cv_csrf_field()
       . '<label class="fl" for="ic">Invite code</label>'
       . '<div class="field"><input id="ic" name="code" type="text" value="'.h($code).'" placeholder="XXXX XXXX XXXX XXXX XXXX XXXX" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" autofocus></div>'
@@ -1826,7 +2172,7 @@ function render_redeem($err = null, $msg = null, $code = '') {
       . '<div class="row" style="margin-top:10px;gap:8px"><button type="button" class="btn btn-ghost" data-cv="rGen" style="padding:10px 16px;font-size:11px">Generate strong keyword</button></div>'
       . '<div id="rgennote" class="warn" style="display:none;margin-top:10px">Generated a strong keyword and filled both boxes. <b>Copy it somewhere safe now</b> &mdash; it is never stored and cannot be recovered.</div>'
       . '<div class="warn" style="margin-top:14px">This keyword is yours alone. Lose it and your access to the vault is gone &mdash; the owner cannot recover it for you, though they can send a fresh invite.</div>'
-      . '<div class="row" style="margin-top:16px"><button class="btn btn-primary" type="submit" data-busytext="Joining&hellip;"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg> Join vault</button>'
+      . '<div class="row" style="margin-top:16px"><button class="btn btn-primary" type="submit" disabled data-busytext="Joining&hellip;"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg> Join vault</button>'
       . '<a class="btn btn-ghost" href="'.APP_BASE.'">Cancel</a></div></form>'
       . '<script src="'.APP_BASE.'words.js"></script>'
       . '<script nonce="'.CSP_NONCE.'">'
@@ -1840,100 +2186,62 @@ function render_redeem($err = null, $msg = null, $code = '') {
       . 'function rGen(){var W=window.CV_WORDS,kw;if(W&&W.length){var r=new Uint32Array(7),o=[];crypto.getRandomValues(r);for(var i=0;i<7;i++)o.push(W[r[i]%W.length]);kw=o.join("-");}else{var c="abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789",r2=new Uint32Array(24);crypto.getRandomValues(r2);kw=[].map.call(r2,function(x){return c[x%c.length];}).join("");}'
       . 'var sy="!@#$%^&*?_+=",rr=new Uint32Array(2);crypto.getRandomValues(rr);kw=kw+"-"+(10+rr[0]%90)+sy[rr[1]%sy.length];'
       . 'var a=document.getElementById("rk"),b=document.getElementById("rk2");a.type="text";a.value=kw;b.type="text";b.value=kw;document.getElementById("rgennote").style.display="block";rShow();}'
-      . '</script>';
+      . '</script>'
+    /* 2026-12-07 (PQ 3d): redeem HERE. The browser sends only the lookup token, gets the wrapped key and
+       the vault ciphertext, unwraps with the code, PROVES the key decrypts this vault, wraps it under
+       the new keyword and sends the finished keyslot. Neither the code nor the keyword is sent. Same
+       checks and wording as the redeem handler. */
+      . '<script src="'.APP_BASE.'cvcrypto.js"></script>'
+      . '<script nonce="'.CSP_NONCE.'">(function(){'
+      . 'var f=document.getElementById("rdForm");if(!f)return;f.querySelector("button[type=submit]").disabled=false;var C=window.CVCrypto,ITER='.(int)VAULT_ITER.',HOME='.json_encode(APP_BASE).',E=function(n){return f.elements[n];};'   // 2026-12-07 (PQ 3f): submit button is rendered disabled; this script enables it (JS-only)
+      . 'function msg(t){var m=document.getElementById("rdmsg");m.className="banner bad";m.textContent=t;m.style.display="flex";}'
+      . 'function post(o){var b=new URLSearchParams({cvt:E("cvt").value,ajax:"1"});for(var k in o){if(Array.isArray(o[k]))o[k].forEach(function(x){b.append(k,x);});else b.set(k,o[k]);}'
+      .   'return fetch("",{method:"POST",body:b,cache:"no-store"}).then(function(r){return r.json();});}'
+      . 'function rec(r){return{nonce:C.fromB64(r.nonce),tag:C.fromB64(r.tag),ct:C.fromB64(r.ct)};}'
+      . 'function eq(a,b){return a&&b&&a.length===b.length&&a.every(function(x,i){return x===b[i];});}'
+      . 'f.addEventListener("submit",function(e){'
+      .   'e.preventDefault();if(f.dataset.cvbusy)return;'
+      .   'if(!C||!window.crypto||!crypto.subtle){msg("This browser cannot encrypt locally. Use a current browser over HTTPS.");return;}'
+      .   'var code=C.normInviteCode(E("code").value),kw=E("keyword").value,kw2=E("keyword2").value;'
+      .   'if(!code){msg("That code is not the right shape - 24 letters and digits. Check for a typo.");return;}'
+      .   'if(!kw||kw!==kw2){msg("Your two keywords are empty or do not match.");return;}'
+      .   'var bits=cvEntropy(kw);if(bits<MIN){msg("That keyword is too weak (~"+bits+" bits; this vault needs ~"+MIN+"). A shared vault is only as strong as its weakest keyword - use Generate.");return;}'
+      .   'var btn=f.querySelector("button[type=submit]");f.dataset.cvbusy="1";if(window.cvBusy)cvBusy(btn,"Joining…");'
+      .   'function fail(t){delete f.dataset.cvbusy;if(window.cvIdle)cvIdle(btn);msg(t||"Could not join that vault; nothing was changed. Try again.");}'
+      .   '(async function(){'
+      .     'var lk=C.toB64(await C.inviteLookup(code));'
+      .     'var p=await post({action:"redeem_fetch",lookup:lk});if(!p||!p.ok){fail(p&&p.err);return;}'
+      .     'var ik=await C.slotKeys(code,C.fromB64(p.inv.salt),p.inv.iter);code="";'
+      .     'var dek=ik?await C.unwrapWithKek(rec(p.inv),ik.kek):null;if(ik)ik.kek.fill(0);if(!dek){fail("That code did not work.");return;}'
+      .     'var pt=await C.decryptDek(rec(p.body),dek),d=null;try{d=pt?JSON.parse(pt):null;}catch(x){}pt=null;'
+      .     'if(!d||!Array.isArray(d.w)){dek.fill(0);fail("That invite does not match its vault. Ask for a new one.");return;}d=null;'
+      .     'var w=await C.wrap(dek,kw,ITER),chk=w?await C.slotKeys(kw,w.salt,w.iter):null,back=chk?await C.unwrapWithKek(w,chk.kek):null;if(chk)chk.kek.fill(0);'
+      .     'if(!w||!eq(back,dek)||!eq(chk.authkey,w.authkey)){dek.fill(0);fail("Self-check failed; nothing was changed. Try again.");return;}dek.fill(0);'
+      .     'var o={action:"redeem_v2",lookup:lk,slot_iter:String(w.iter),slot_salt:C.toB64(w.salt),slot_nonce:C.toB64(w.nonce),slot_tag:C.toB64(w.tag),'
+      .       'slot_ct:C.toB64(w.ct),new_authkey:C.toB64(w.authkey),"collide_v[]":[],"collide_a[]":[]};'   // 2026-12-07 (pre-push review): [] names, or PHP keeps only the LAST entry
+      .     'var s=await post({action:"kw_salts",vault_id:"0"});'
+      .     'for(var x of ((s&&s.slots)||[])){var kx=await C.slotKeys(kw,C.fromB64(x.salt),x.iter);if(kx){kx.kek.fill(0);o["collide_v[]"].push(x.ref);o["collide_a[]"].push(C.toB64(kx.authkey));}}'
+      .     'var j=await post(o);if(!j||!j.ok){fail(j&&j.err);return;}'
+      .     'E("code").value="";E("keyword").value="";E("keyword2").value="";location.href=HOME;'
+      .   '})().catch(function(){fail("Network error - nothing was changed. Try again.");});'
+      . '});})();</script>';
     auth_shell('redeem invite', $inner);
 }
 
-if ($action === 'redeem') {
-    $code = invite_norm($_POST['code'] ?? '');
-    $kw   = (string)($_POST['keyword']  ?? '');
-    $kw2  = (string)($_POST['keyword2'] ?? '');
-    if (!invite_shape_ok($code)) { render_redeem('That code is not the right shape - 24 letters and digits. Check for a typo.'); exit; }
-    if ($kw === '' || $kw !== $kw2) { render_redeem('Your two keywords are empty or do not match.', null, invite_fmt($code)); exit; }
-    $bits = cv_entropy($kw);
-    if ($bits < MIN_KEYSLOT_BITS) {
-        render_redeem('That keyword is too weak (~'.$bits.' bits; this vault needs ~'.MIN_KEYSLOT_BITS.'). A shared vault is only as strong as its weakest keyword - use Generate.', null, invite_fmt($code)); exit;
-    }
-    $hash = invite_hash($code);
-    $st = mysqli_prepare($con, "SELECT * FROM vault_invite WHERE code_hash=? LIMIT 1");
-    mysqli_stmt_bind_param($st, 's', $hash);
-    mysqli_stmt_execute($st); $res = mysqli_stmt_get_result($st);
-    $inv = $res ? mysqli_fetch_assoc($res) : null;
-    if (!$inv)                                        { render_redeem('No open invite matches that code.'); exit; }
-    if ($inv['used_at'] !== null)                     { render_redeem('That invite has already been used. Ask for a new one.'); exit; }
-    if (strtotime($inv['expires_at']) <= time())      { render_redeem('That invite has expired. Ask for a new one.'); exit; }
-    if ((int)$inv['fails'] >= INVITE_MAX_FAILS)       { render_redeem('That invite was tried too many times and is no longer valid.'); exit; }
-    if ($inv['wrapped_dek'] === null)                 { render_redeem('That invite is no longer usable. Ask for a new one.'); exit; }
-
-    $dek = v_unwrap(['iter'=>$inv['iterations'],'salt'=>$inv['salt'],'nonce'=>$inv['nonce'],
-                     'tag'=>$inv['tag'],'ct'=>$inv['wrapped_dek']], $code);
-    if ($dek === false) {
-        $b = mysqli_prepare($con, "UPDATE vault_invite SET fails=fails+1 WHERE id=?");
-        mysqli_stmt_bind_param($b, 'i', $inv['id']); mysqli_stmt_execute($b);
-        render_redeem('That code did not work.'); exit;
-    }
-    $vid = (int)$inv['vault_id'];
-    $have = mysqli_prepare($con, "SELECT id FROM vault_keyslot WHERE vault_id=? AND user_id=? LIMIT 1");
-    mysqli_stmt_bind_param($have, 'ii', $vid, $__uid);
-    mysqli_stmt_execute($have); $hr = mysqli_stmt_get_result($have);
-    if ($hr && mysqli_fetch_assoc($hr)) { render_redeem('You already have access to that vault with your own keyword.'); exit; }
-
-    $slot = v_wrap($dek, $kw, VAULT_ITER);
-    if ($slot === false || v_unwrap($slot, $kw) !== $dek) { render_redeem('Self-check failed; nothing was changed. Try again.'); exit; }
-
-    $ok = false;
-    if (mysqli_begin_transaction($con)) do {   // 2026-09-07 (security review): skip the block if the txn could not start
-        $i = mysqli_prepare($con, "INSERT INTO vault_keyslot (vault_id,user_id,label_enc,iterations,salt,nonce,tag,wrapped_dek) VALUES (?,?,?,?,?,?,?,?)");
-        if (!$i) break;
-        mysqli_stmt_bind_param($i, 'iisissss', $vid, $__uid, $inv['label_enc'], $slot['iter'], $slot['salt'], $slot['nonce'], $slot['tag'], $slot['ct']);
-        if (!mysqli_stmt_execute($i)) break;
-        // burn the invite: mark used AND destroy the wrapped key, so the code is dead
-        $m = mysqli_prepare($con, "UPDATE vault_invite SET used_at=NOW(), wrapped_dek=NULL WHERE id=? AND used_at IS NULL");
-        if (!$m) break;
-        mysqli_stmt_bind_param($m, 'i', $inv['id']);
-        if (!mysqli_stmt_execute($m) || mysqli_stmt_affected_rows($m) !== 1) break;
-        // prove the new keyslot works, before committing
-        $back = null;
-        foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] === $vid) $back = $r;
-        if (!$back || vault_try_open($back, $kw) === false) break;
-        $ok = true;
-    } while (false);
-    if (!$ok) { mysqli_rollback($con); render_redeem('Could not join that vault; nothing was changed. Try again.'); exit; }
-    mysqli_commit($con);
-    // 2026-09-03: do NOT re-render the form on success - that left the invitee staring
-    //   at an empty invite box. Put them on the vault, where the keyword box is, and
-    //   carry a one-shot message across the redirect.
-    $__clash = vault_keyword_collision($con, $__uid, $kw, $vid);
-    $_SESSION['cv_flash'] = 'You are in. Enter the keyword you just chose to open the vault.'
-        . ($__clash > 0 ? ' Note: that keyword also opens another of your vaults - if it were ever exposed, both would be.' : '');
-    header('Location: ' . APP_BASE); exit;
-}
+// 2026-12-07 (PQ 3f): the old `redeem` handler (code + keyword in the request) was removed - see redeem_fetch / redeem_v2.
 if (($_GET['screen'] ?? '') === 'redeem') { render_redeem(); exit; }
 
 // 2026-09-03: invite creation lives on its own pages, so a slow form fill or an
 //   error can never be wiped by the vault's 60s auto-lock.
-if ($action === 'transfer_form' || $action === 'transfer_confirm') {
+if ($action === 'transfer_form') {   // 2026-12-07 (PQ 3f): page only; the change itself is transfer_v2
     $vid = (int)($_POST['vault_id'] ?? 0);
     $row = null;
     foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] === $vid) $row = $r;
     if (!$row)                            { render_generic_notice('Vault not found', 'That vault does not exist, or you cannot open it.'); exit; }
     if ((int)$row['owner_id'] !== $__uid) { render_generic_notice('Not allowed', 'Only the owner of this vault can transfer it.'); exit; }
-    if ($action === 'transfer_form')      { render_transfer_form($con, $vid, $__uid); exit; }
-
-    $nw = (int)($_POST['new_owner'] ?? 0);
-    $kw = (string)($_POST['keyword'] ?? '');
-    if ($nw <= 0)  { render_transfer_form($con, $vid, $__uid, 'Choose who should become the owner.'); exit; }
-    if ($kw === '') { render_transfer_form($con, $vid, $__uid, 'Enter your keyword to confirm.'); exit; }
-    // proving the keyword means a hijacked session alone is not enough to give the vault away
-    if (vault_try_open($row, $kw) === false) { kw_fail_record($con, $__uid); render_transfer_form($con, $vid, $__uid, 'Wrong keyword - nothing was changed.'); exit; }
-    $e = auth_stepup_check($con, $__uid, (string)($_POST['stepup'] ?? ''));
-    if ($e !== '') { render_transfer_form($con, $vid, $__uid, $e); exit; }
-    $e2 = vault_transfer_owner($con, $row, $__uid, $nw);
-    if ($e2 !== null) { render_transfer_form($con, $vid, $__uid, $e2); exit; }
-    $_SESSION['cv_flash'] = 'Ownership transferred. You can still open and read this vault with your keyword, but you can no longer change it, invite, or remove anyone.';
-    header('Location: ' . APP_BASE); exit;
+    render_transfer_form($con, $vid, $__uid); exit;   // 2026-12-07 (PQ 3f): transfer_confirm removed - see transfer_v2
 }
-if ($action === 'revoke_form' || $action === 'revoke_confirm') {
+if ($action === 'revoke_form') {   // 2026-12-07 (PQ 3f): page only; the change itself is revoke_v2
     $vid = (int)($_POST['vault_id'] ?? 0);
     $kid = (int)($_POST['keyslot_id'] ?? 0);
     $row = null;
@@ -1948,22 +2256,7 @@ if ($action === 'revoke_form' || $action === 'revoke_confirm') {
     if (!$target)                               { render_generic_notice('Nothing to remove', 'That access has already been removed.'); exit; }
     if ((int)$target['user_id'] === $__uid)     { render_generic_notice('Not allowed', 'You cannot remove your own access - that would leave the vault with no way in.'); exit; }
 
-    if ($action === 'revoke_form') { render_revoke_form($con, $vid, $kid, $__uid); exit; }
-
-    $kw = (string)($_POST['keyword'] ?? '');
-    if ($kw === '') { render_revoke_form($con, $vid, $kid, $__uid, 'Enter your keyword to confirm.'); exit; }
-    $e = auth_stepup_check($con, $__uid, (string)($_POST['stepup'] ?? ''));
-    if ($e !== '')  { render_revoke_form($con, $vid, $kid, $__uid, $e); exit; }
-
-    $dropped = 0;
-    foreach ($slots as $k) if ((int)$k['user_id'] !== $__uid && (int)$k['id'] !== $kid) $dropped++;
-    $err2 = vault_revoke($con, $row, $__uid, $kw);
-    // 2026-09-08 (L1): vault_revoke() reports a wrong keyword by message, so count it here.
-    if ($err2 !== null && strpos($err2, 'Wrong keyword') === 0) kw_fail_record($con, $__uid);
-    if ($err2 !== null) { render_revoke_form($con, $vid, $kid, $__uid, $err2); exit; }
-    $_SESSION['cv_flash'] = 'Access removed and the vault re-keyed under a new key. Your keyword is unchanged.'
-        . ($dropped > 0 ? ' '.$dropped.' other '.($dropped===1?'person needs':'people need').' a fresh invite.' : '');
-    header('Location: ' . APP_BASE); exit;
+    render_revoke_form($con, $vid, $kid, $__uid); exit;   // 2026-12-07 (PQ 3f): revoke_confirm removed - see revoke_v2
 }
 // 2026-09-05: delete a vault. Owner only, and gated on the authenticator step-up plus a
 //   typed confirmation rather than the vault keyword - see vault_delete() for why.
@@ -1998,341 +2291,12 @@ if ($action === 'invite_form') {
     if (!vault_is_owner($con, $vid, $__uid)) { render_generic_notice('Not allowed', 'Only the owner of this vault can invite people to it.'); exit; }
     render_invite_form($vid); exit;
 }
-if ($action === 'invite_create') {
-    // Granting access to a seed is the highest-privilege action here, so it needs BOTH
-    // the vault keyword (technically required, to recover the key) AND a current
-    // authenticator code - a walk-up at an unlocked screen must not be enough.
-    $vid   = (int)($_POST['vault_id'] ?? 0);
-    $kw    = (string)($_POST['keyword'] ?? '');
-    $label = trim((string)($_POST['label'] ?? ''));
-    if ($label === '')                                      { render_invite_form($vid, $label, 'Give the invite a label, so you remember who it was for.'); exit; }
-    if (!preg_match('/^[\pL\pN ._-]{1,32}$/u', $label))      { render_invite_form($vid, '', 'Label: up to 32 letters, numbers, spaces, dots or dashes.'); exit; }
-    if ($vid <= 0 || $kw === '')                            { render_invite_form($vid, $label, 'Enter your keyword to create an invite.'); exit; }
-    if (!vault_is_owner($con, $vid, $__uid))                { render_generic_notice('Not allowed', 'Only the owner of this vault can invite people to it.'); exit; }
-    $e = auth_stepup_check($con, $__uid, (string)($_POST['stepup'] ?? ''));
-    if ($e !== '')                                          { render_invite_form($vid, $label, $e); exit; }
-    $row = null;
-    foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] === $vid) $row = $r;
-    $open = $row ? vault_try_open($row, $kw) : false;
-    if (!$row)                        { render_invite_form($vid, $label, 'Vault not found.'); exit; }
-    if ($open === false)              { kw_fail_record($con, $__uid); render_invite_form($vid, $label, 'Wrong keyword - no invite was created.'); exit; }
-    if ((int)$row['format'] !== 2)    { render_invite_form($vid, $label, 'This vault is not on the shared-capable format yet. Unlock it once to upgrade it, then try again.'); exit; }
-    $code = invite_new_code();
-    $err3 = vault_invite_create($con, $row, $__uid, $code, $label, $open[1]);
-    if ($err3 !== null) { render_invite_form($vid, $label, $err3); exit; }
-    render_invite_code($code, $label); exit;
-}
-
-/* 2026-09-08 (Pass 7): change YOUR OWN keyword on a vault somebody else owns.
-   Rate limiting needs nothing here: the one-gate near the top of this file already fires for any
-   POST carrying `keyword` or `new_keyword`, so both the wrong-keyword budget and the work budget
-   apply to this action the moment it exists. That is the whole point of gating in one place.
-   The OWNER is deliberately refused and sent to Edit instead. Edit rotates the data key when the
-   vault has a single holder, so it does strictly more; offering an owner two keyword paths of
-   different strength is a trap, and for a SHARED vault Edit already performs exactly this re-wrap,
-   so nothing is lost by refusing here.
-   No step-up code, deliberately and consistently with Edit: the current keyword is the proof, and
-   whoever holds it can already read the seed - a worse outcome than changing it. */
-if ($action === 'rekey_slot') {
-    $activeTab = 'unlock';
-    $vid   = (int)($_POST['vault_id'] ?? 0);
-    $kw    = (string)($_POST['keyword'] ?? '');
-    $newkw = (string)($_POST['new_keyword'] ?? '');
-    $row = null;
-    foreach (vault_rows_for($con, $__uid) as $r) if ((int)$r['id'] === $vid) $row = $r;   // only vaults you can open
-    if (!$row) { $_SESSION['cv_flash'] = 'Vault not found.'; header('Location: ' . APP_BASE); exit; }
-    if ((int)$row['owner_id'] === $__uid) {
-        $_SESSION['cv_flash'] = 'You own this vault - use Edit to change its keyword, which also retires the old one.';
-        header('Location: ' . APP_BASE); exit;
-    }
-    if ($kw === '' || $newkw === '')                        $__rkErr = 'Enter your current keyword and the new one.';
-    // the floor applies to a guest too: a shared vault is only as strong as its weakest keyword,
-    // so somebody with read access must not be able to soften the lock on somebody else's seed.
-    elseif (cv_entropy($newkw) < MIN_KEYSLOT_BITS)
-        $__rkErr = 'That new keyword is too weak (~'.cv_entropy($newkw).' bits; needs ~'.MIN_KEYSLOT_BITS.'). Nothing was changed.';
-    else {
-        $__rkErr = vault_rewrap_slot($con, $row, $__uid, $kw, $newkw);
-        if ($__rkErr !== null && strpos($__rkErr, 'Wrong keyword') === 0) kw_fail_record($con, $__uid);
-    }
-    $_SESSION['cv_flash'] = ($__rkErr === null)
-        ? 'Your keyword for this vault has been changed. Your old one no longer opens it. Nobody else was affected.'
-        : $__rkErr;
-    $kw = $newkw = '';
-    header('Location: ' . APP_BASE); exit;
-}
-
-if ($action === 'create') {
-    $activeTab = 'create';
-    $kw  = (string)($_POST['keyword']  ?? '');
-    $kw2 = (string)($_POST['keyword2'] ?? '');
-    $words = seed_normalise($_POST['w'] ?? []);
-    $pin = trim((string)($_POST['pin'] ?? ''));
-    $pass = trim((string)($_POST['pass'] ?? ''));
-    $vname = trim((string)($_POST['vname'] ?? ''));
-
-    if ($kw === '' || $kw !== $kw2)        $err = 'Keywords are empty or do not match.';
-    // 2026-09-07 (security review): bound PIN/passphrase length so the encrypted payload cannot be
-    //   silently truncated by the ciphertext column on a non-strict SQL server (permanent, unnoticed
-    //   loss of the phrase). The generous caps keep the JSON well within varbinary(2048).
-    elseif (strlen($pin) > 128)  $err = 'PIN is too long (max 128 characters).';
-    elseif (strlen($pass) > 512) $err = 'Passphrase is too long (max 512 characters).';
-    // 2026-09-07 (security review): cap vaults per account. Each keyword attempt costs one PBKDF2
-    //   derivation, so an unbounded vault count is a DoS lever (see the unlock handler).
-    elseif (vault_count_for($con, $__uid) >= MAX_VAULTS_PER_ACCOUNT)
-        $err = 'You have reached the maximum of '.MAX_VAULTS_PER_ACCOUNT.' vaults for one account.';
-    elseif ($vname !== '' && !preg_match('/^[\pL\pN ._\-]{1,40}$/u', $vname))
-        $err = 'Vault name: up to 40 letters, numbers, spaces, dots, dashes.';
-    // 2026-09-03: the entropy floor applies to the OWNER too. It previously only
-    //   applied to people joining by invite, which was backwards - the owner's keyword
-    //   protects the same seed, and a vault is only as strong as its weakest keyword.
-    elseif (cv_entropy($kw) < MIN_KEYSLOT_BITS)
-        $err = 'That keyword is too weak (~'.cv_entropy($kw).' bits; this vault needs ~'.MIN_KEYSLOT_BITS.'). Use Generate, or a longer passphrase.';
-    elseif (!in_array(count($words), SEED_LENGTHS, true))
-        $err = 'A recovery phrase must be ' . seed_lengths_text() . ' words - you entered ' . count($words) . '.';
-    elseif (in_array('', $words, true))
-        $err = 'There is a gap in the words. Fill every slot up to the length you are using.';
-    // 2026-09-03: this used to be a hard refusal, because unlock stopped at the first
-    //   matching vault and the second became unreachable. The chooser fixed that, so it
-    //   is now only a warning: sharing a keyword means one compromise exposes both.
-    
-    else {
-        $payload = json_encode(['w' => $words, 'pin' => $pin, 'pass' => $pass], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        $rec = v_encrypt($payload, $kw, VAULT_ITER);
-        if ($rec === false) $err = 'Encryption failed.';
-        else {
-            $nenc = ($vname !== '') ? ak_encrypt($vname, ak_ctx_name($__uid)) : null;
-            $stmt = mysqli_prepare($con, "INSERT INTO vault (user_id,iterations,salt,nonce,tag,ciphertext,name_enc) VALUES (?,?,?,?,?,?,?)");
-            mysqli_stmt_bind_param($stmt, 'iisssss', $__uid, $rec['iter'], $rec['salt'], $rec['nonce'], $rec['tag'], $rec['ct'], $nenc);
-            if (mysqli_stmt_execute($stmt)) {
-                $newid = mysqli_insert_id($con);
-                $clash = vault_keyword_collision($con, $__uid, $kw, $newid);   // self-bounds past COLLISION_CHECK_MAX vaults
-                $msg = 'Vault ' . ($vname !== '' ? '"' . $vname . '" ' : '') . 'encrypted and stored.'
-                     . ($clash > 0 ? ' Note: that keyword also opens another of your vaults - if it were ever exposed, both would be.' : '');
-            }
-            else $err = 'Could not store vault.';
-        }
-        $kw = $kw2 = $payload = ''; $words = []; // best-effort wipe
-    }
-}
-elseif ($action === 'unlock') {
-    $activeTab = 'unlock';
-    $kw = (string)($_POST['keyword'] ?? '');
-    if ($kw === '') $err = 'Enter a keyword.';
-    else {
-        // 2026-09-03: when the chooser tells us WHICH vault, derive the key once against
-        //   that vault alone. Two vaults sharing a keyword is then harmless - you picked
-        //   one - and an unlock costs one derivation however many vaults you own.
-        $__want = (int)($_POST['vault_id'] ?? 0);
-        $__rows = vault_rows_for($con, $__uid);
-        // 2026-09-07 (security review): never fan out across every vault. With no chosen vault and
-        //   more than one reachable, refuse (the chooser always sends a ref) - a crafted POST could
-        //   otherwise force one ~1s PBKDF2 derivation per vault, an unbounded CPU-amplification DoS.
-        if ($__want <= 0 && count($__rows) > 1) {
-            $err = 'Choose a vault first.';
-            $pickedVault = 0; $kw = '';
-        } else {
-        if ($__want > 0) {
-            $__only = [];
-            foreach ($__rows as $r) if ((int)$r['id'] === $__want) $__only[] = $r;
-            if ($__only) $__rows = $__only;
-        }
-        foreach ($__rows as $row) {
-            $open = vault_try_open($row, $kw);          // 2026-09-03: handles format 1 and 2
-            if ($open === false) continue;
-            $data = json_decode($open[0], true);
-            if (!is_array($data) || !isset($data['w'])) continue;
-            $revealed = $data; $revealedId = (int)$row['id'];
-            // 2026-09-07 (security review): stamp the keyslot's last_used_at on a successful open so
-            //   the owner has a usage signal (the column existed but was never written). No IP.
-            if ((int)$row['format'] === 2) {
-                $__lu = mysqli_prepare($con, "UPDATE vault_keyslot SET last_used_at=NOW() WHERE vault_id=? AND user_id=?");
-                if ($__lu) { mysqli_stmt_bind_param($__lu, 'ii', $revealedId, $__uid); mysqli_stmt_execute($__lu); }
-            }
-            // 2026-09-03: existing keywords predate the floor. Measure in memory and
-            //   nudge - never blocking, never stored, never logged.
-            $__kwBits = cv_entropy($kw);
-            // 2026-09-08 (second independent review, HIGH): this used to advise "Edit, then New
-            //   keyword", which did NOT retire the weak keyword - setting a new keyword re-wrapped
-            //   the existing data key rather than replacing it, so anyone holding an old copy of
-            //   this vault's rows plus the OLD keyword could still read it, and every later edit,
-            //   indefinitely. The advice then became "create a new vault and copy the phrase over".
-            // 2026-09-08 (Pass 5): a real re-key now exists for a vault only YOU can open, so the
-            //   simple advice is correct again for that case - see vault_save(). A SHARED vault
-            //   still cannot rotate on a keyword change without cutting the other people off, so
-            //   it keeps the longer remedy. The advice therefore has to follow the keyslot count,
-            //   or it is confidently wrong in one of the two cases.
-            // Plain language only here - UI copy never names internal mechanisms.
-            if ($__kwBits < MIN_KEYSLOT_BITS) {
-                $__shared = false;
-                if ((int)$row['format'] === 2) {
-                    $__sc = mysqli_prepare($con, "SELECT COUNT(*) c FROM vault_keyslot WHERE vault_id=?");
-                    if ($__sc) {
-                        mysqli_stmt_bind_param($__sc, 'i', $revealedId); mysqli_stmt_execute($__sc);
-                        $__scr = mysqli_stmt_get_result($__sc); $__scrow = $__scr ? mysqli_fetch_assoc($__scr) : null;
-                        $__shared = $__scrow ? ((int)$__scrow['c'] > 1) : true;   // unknown -> assume shared, the cautious advice
-                    } else { $__shared = true; }
-                }
-                $notice = 'Your keyword measures about '.$__kwBits.' bits. New keywords now need ~'.MIN_KEYSLOT_BITS.'. '
-                        . ($__shared
-                           ? 'Because other people can open this vault, changing your keyword here does not retire the old one. To replace it properly, remove the other people from this vault, set a strong new keyword, then invite them back.'
-                           : 'Use Edit and set a strong new keyword - on this vault that fully replaces the old one, which will stop opening it.');
-                unset($__shared, $__sc, $__scr, $__scrow);
-            }
-            // 2026-09-03: transparent migration to the shared-capable format, gated by config.
-            //   A failure here is harmless: the vault stays format 1 and is already revealed.
-            $__upgraded = false;
-            if (VAULT_AUTO_UPGRADE && (int)$row['format'] === 1
-                && vault_upgrade_v2($con, $revealedId, $__uid, $kw, $open[0])) {
-                $msg = 'Vault upgraded to the shared-capable format.';
-                $__upgraded = true;
-            }
-            /* 2026-09-08 (Pass 8): re-pad an older vault the first time it is opened. Padding cost
-               nothing to add for NEW writes, but an existing vault keeps leaking its length until
-               something re-encrypts it - and a vault nobody edits would leak for ever. There is no
-               server-side migration for this and there should not be: re-encrypting needs the data
-               key, the data key needs a keyword, and nothing here holds one. The keyword the owner
-               just typed is the only moment it CAN happen, which is the same reasoning the format
-               upgrade above already runs on.
-               Safe by construction: it re-encrypts the SAME payload under the SAME data key, so no
-               keyslot and nobody else's access is involved. Verified before the write, scoped, and
-               affected-rows checked; if any of that fails nothing is written and the vault stays
-               unpadded and perfectly openable. Never fatal to a read. */
-            // NOT after a successful upgrade: vault_upgrade_v2() re-encrypts through
-            // v_encrypt_dek(), so it has already written a padded ciphertext. Without this guard
-            // the length below is read from the PRE-upgrade snapshot and we would encrypt and
-            // write a second time for nothing.
-            if (!$__upgraded && (int)$row['format'] === 2 && strlen((string)$row['ciphertext']) < VAULT_PT_MAX) {
-                $__rp = v_encrypt_dek($open[0], $open[1]);
-                if ($__rp !== false && v_decrypt_dek($__rp, $open[1]) === $open[0]
-                    && strlen($__rp['ct']) === VAULT_PT_MAX) {
-                    $__rpq = mysqli_prepare($con, "UPDATE vault SET nonce=?,tag=?,ciphertext=?
-                                                   WHERE id=? AND format=2 AND user_id=?");
-                    if ($__rpq) {
-                        // scoped to the CALLER's id, which is the owner clause every other write in
-                        // this file carries. It also makes this self-limiting: a guest opening
-                        // somebody else's vault matches 0 rows and writes nothing, so a read never
-                        // mutates a row the reader does not own. The owner re-pads it themselves.
-                        mysqli_stmt_bind_param($__rpq, 'sssii', $__rp['nonce'], $__rp['tag'], $__rp['ct'], $revealedId, $__uid);
-                        mysqli_stmt_execute($__rpq);
-                    }
-                }
-                unset($__rp, $__rpq);
-            }
-            unset($__upgraded);
-            break;
-        }
-        if ($revealed === null) {   // 2026-09-08 (L1): count the wrong keyword
-            kw_fail_record($con, $__uid);
-            $err = ($__want > 0) ? 'That keyword does not open the vault you chose.' : 'No vault matches that keyword.';
-        }
-        $pickedVault = $__want;   // stay on that vault's keyword step either way
-        $kw = '';
-        }
-    }
-    // 2026-09-03: AJAX REVEAL. The phrase is returned as JSON and written into the grid by
-    //   script, so it is never part of an HTML document: no copy in the page source, none
-    //   in bfcache, nothing for view-source to show. And because the keyword arrives on an
-    //   XHR rather than a form navigation, no history entry ever holds it - so there is
-    //   nothing a reload, a back/forward, or a crash-restore could resubmit. That removes
-    //   the whole class rather than defusing one route through it.
-    if (($_POST['ajax'] ?? '') === '1') {
-        header('Content-Type: application/json');
-        if ($revealed === null) { echo json_encode(['ok'=>false,'err'=>$err]); exit; }
-        echo json_encode([
-            'ok'       => true,
-            'vault_id' => (int)$revealedId,
-            'words'    => array_values(array_map('strval', (array)($revealed['w'] ?? []))),
-            'pin'      => (string)($revealed['pin']  ?? ''),
-            'pass'     => (string)($revealed['pass'] ?? ''),
-            'msg'      => $msg,
-            'notice'   => $notice,
-        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-        exit;
-    }
-    // Without script there is no reveal at all. The old path embedded the phrase in the
-    // response; that is deliberately gone rather than kept as a fallback.
-    if ($revealed !== null) {
-        $revealed = null;
-        $err = 'JavaScript is required to open a vault. The phrase is fetched separately so it never lands in the page source.';
-    }
-}
-elseif ($action === 'update') {
-    $activeTab = 'unlock';
-    $vid   = (int)($_POST['vault_id'] ?? 0);
-    $kw    = (string)($_POST['keyword'] ?? '');
-    $newkw = (string)($_POST['new_keyword'] ?? '');
-    $words = seed_normalise($_POST['w'] ?? []);
-    $pin   = trim((string)($_POST['pin'] ?? ''));
-    $pass  = trim((string)($_POST['pass'] ?? ''));
-    if ($vid > 0) { $revealed = ['w'=>$words,'pin'=>$pin,'pass'=>$pass]; $revealedId = $vid; }   // 2026-09-01: keep edits visible if update errors
-    if ($vid <= 0 || $kw === '')          $err = 'Enter your keyword to save.';
-    // 2026-09-03: a keyword CHANGE must clear the same floor as a new one
-    elseif ($newkw !== '' && cv_entropy($newkw) < MIN_KEYSLOT_BITS)
-        $err = 'That new keyword is too weak (~'.cv_entropy($newkw).' bits; needs ~'.MIN_KEYSLOT_BITS.'). Nothing was changed.';
-    
-    elseif (!in_array(count($words), SEED_LENGTHS, true))
-        $err = 'A recovery phrase must be ' . seed_lengths_text() . ' words - this one has ' . count($words) . '.';
-    elseif (in_array('', $words, true))
-        $err = 'There is a gap in the words. Fill every slot.';
-    // 2026-09-08 (second independent review): the SAME length caps the create path has carried
-    //   since 2026-09-07. This handler had none, so an over-long passphrase produced a payload
-    //   bigger than varbinary(2048): on a non-strict server MySQL truncates it, the GCM tag then
-    //   never verifies again and the vault is permanently unopenable while the UI says "updated".
-    //   vault_save() now also checks affected_rows, so a strict server's rejection is no longer
-    //   silent - but the payload must be bounded on the way in, not just caught on the way out.
-    elseif (strlen($pin) > 128)
-        $err = 'PIN is too long (max 128 characters). Nothing was changed.';
-    elseif (strlen($pass) > 512)
-        $err = 'Passphrase is too long (max 512 characters). Nothing was changed.';
-    else {
-        // 2026-09-03: find it among the vaults this user can open (owner OR keyslot holder),
-        //   so someone sharing the vault can save edits too. Access is proven by the keyword.
-        $row = null;
-        foreach (vault_rows_for($con, $__uid) as $r) { if ((int)$r['id'] === $vid) { $row = $r; break; } }
-        $open = $row ? vault_try_open($row, $kw) : false;
-        if (!$row)               $err = 'Vault not found.';
-        elseif ($open === false) { kw_fail_record($con, $__uid); $err = 'Wrong keyword — cannot update this vault.'; }   // 2026-09-08 (L1): count the wrong keyword
-        elseif ((int)$row['owner_id'] !== $__uid) $err = 'Read-only: only the owner of this vault can change what it contains.';
-        else {
-            $payload = json_encode(['w'=>$words,'pin'=>$pin,'pass'=>$pass], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-            $__rotated = false;
-            $err = vault_save($con, $row, $__uid, $kw, $newkw, $payload, $open[1], $__rotated);
-            if ($err === null) {
-                // rename is owner-only, like every other change to a vault
-                $vname = trim((string)($_POST['vname'] ?? ''));
-                if ($vname === '' || preg_match('/^[\pL\pN ._\-]{1,40}$/u', $vname)) {
-                    $nenc = ($vname !== '') ? ak_encrypt($vname, ak_ctx_name($__uid)) : null;
-                    // 2026-09-03: AND user_id=? added. It cannot change the outcome here -
-                    //   the owner check above already proved $__uid owns $vid, and owner_id
-                    //   IS vault.user_id - but every other write in this file carries its
-                    //   owner clause, and without it a refactor upstream would turn this
-                    //   line into a rename-any-vault-by-id hole without a word of warning.
-                    $un = mysqli_prepare($con, "UPDATE vault SET name_enc=? WHERE id=? AND user_id=?");
-                    if ($un) { mysqli_stmt_bind_param($un, 'sii', $nenc, $vid, $__uid); mysqli_stmt_execute($un); }
-                }
-                $__clash = ($newkw !== '') ? vault_keyword_collision($con, $__uid, $newkw, $vid) : 0;
-                // 2026-09-08 (Pass 5): say which of the two actually happened, because the
-                //   difference is the whole point. A rotation retires the old keyword; a
-                //   re-wrap does not, and pretending otherwise is what the old copy did.
-                //   Plain language - UI copy never names internal mechanisms.
-                $msg = 'Vault updated.'
-                     . ($newkw === '' ? '' : ($__rotated
-                        ? ' Keyword changed - the old one no longer opens this vault, even for'
-                          . ' someone holding an old copy of it.'
-                        : ' Keyword changed for you, and everyone else with access keeps theirs.'
-                          . ' Note: the old keyword still opens this vault for anyone holding an'
-                          . ' older copy of it. To retire it completely, remove the other people'
-                          . ' from this vault - that replaces the key - then invite them back.'))
-                     . ($__clash > 0 ? ' Note: that keyword also opens another of your vaults - if it were ever exposed, both would be.' : '');
-                $revealed = ['w'=>$words,'pin'=>$pin,'pass'=>$pass]; $revealedId = $vid;
-            }
-            $payload = '';
-        }
-    }
-    $kw = $newkw = '';
-    if (($_POST['ajax'] ?? '') === '1') { header('Content-Type: application/json'); echo json_encode(['ok'=>($err===null),'msg'=>$msg,'err'=>$err]); exit; }
-}
-elseif ($action === 'invite_cancel') {
+/* 2026-12-07 (PQ 3f): the old keyword-carrying handlers were removed here - invite_create, rekey_slot,
+   create, unlock (its keyword path) and update. Their replacements (invite_create_v2,
+   rekey_v2, create_v2, unlock_params/unlock_open, save_v2) never receive a keyword or a phrase, and
+   keyslots from before are enrolled once through unlock_upgrade (LEGACY_UPGRADE_ROUTE), so nothing
+   needs the old routes. A stale page posting one of them now just re-renders. */
+if ($action === 'invite_cancel') {
     // Cancelling only ever removes access, so it does not need step-up.
     $activeTab = 'unlock';
     $iid = (int)($_POST['invite_id'] ?? 0);
@@ -2357,6 +2321,8 @@ elseif ($action === 'invite_cancel') {
 </head>
 <body>
 <script src="<?php echo APP_BASE;?>words.js"></script>
+<script src="<?php echo APP_BASE;?>cvcrypto.js"></script><!-- 2026-12-07 (PQ 3a): in-browser unlock -->
+
 <div class="wrap">
   <div class="top">
     <div class="brand">
@@ -2424,7 +2390,8 @@ elseif ($action === 'invite_cancel') {
       </form>
       <?php endif; ?>
       <div class="gridhead" style="margin-top:0"><span class="t">Opening <?php echo $__vname($__target);?></span></div>
-      <p class="lead">The key is derived in memory to decrypt the phrase &mdash; the keyword is never placed in a URL, saved, or logged.</p>
+      <!-- 2026-12-07 (PQ 3f): the key is now derived in the browser -->
+      <p class="lead">The key is derived in this browser &mdash; your keyword never leaves it, and is never saved or logged.</p>
       <div id="unlockmsg"></div>
       <form method="POST" action="" autocomplete="off" id="unlockForm">
         <input type="hidden" name="action" value="unlock">
@@ -2435,7 +2402,7 @@ elseif ($action === 'invite_cancel') {
           <input id="uk" name="keyword" type="password" placeholder="••••••••••••••••" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"<?php echo $revealed===null?' autofocus':'';?>>
           <button type="button" class="eye" data-cv="peek" data-cv-for="uk" aria-label="show"><svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
         </div>
-        <div class="row"><button class="btn btn-primary" type="submit" data-busytext="Decrypting&hellip;"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg> Decrypt</button></div>
+        <div class="row"><button class="btn btn-primary" type="submit" disabled data-busytext="Decrypting&hellip;"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg> Decrypt</button></div>
       </form>
       <?php if((int)$__target['owner_id'] === $__uid): ?>
       <!-- 2026-09-05: reachable WITHOUT unlocking, deliberately: a vault whose keyword has
@@ -2479,7 +2446,7 @@ elseif ($action === 'invite_cancel') {
             <div><label class="fl" for="enk">New keyword (optional)</label><div class="field"><input id="enk" name="new_keyword" type="password" placeholder="blank = keep current; needs ~<?php echo (int)MIN_KEYSLOT_BITS;?>+ bits" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false"></div></div>
           </div>
           <div id="editmsg" class="banner" style="display:none;margin:14px 0 0"></div>
-          <div class="row"><button class="btn btn-primary" type="submit" data-busytext="Saving…"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M20 6 9 17l-5-5"/></svg> Save changes</button><button class="btn btn-ghost" type="button" data-cv="reload">Cancel</button></div>
+          <div class="row"><button class="btn btn-primary" type="submit" disabled data-busytext="Saving…"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M20 6 9 17l-5-5"/></svg> Save changes</button><button class="btn btn-ghost" type="button" data-cv="reload">Cancel</button></div>
         </div>
         <?php endif; ?>
       </form>
@@ -2521,7 +2488,8 @@ elseif ($action === 'invite_cancel') {
              somebody who thought their keyword had leaked had to ask the owner to remove and
              re-invite them. Its own form, because nesting a form inside #editForm is invalid HTML
              and #editForm posts action=update. -->
-        <form method="POST" action="" autocomplete="off" style="margin-top:14px" id="rkForm" data-cv-validate="validateRekey">
+        <!-- 2026-12-07 (PQ 3e): data-cv-validate removed - the in-browser rekey script runs validateRekey() itself. -->
+        <form method="POST" action="" autocomplete="off" style="margin-top:14px" id="rkForm">
           <input type="hidden" name="action" value="rekey_slot">
           <?php echo cv_csrf_field();?>
           <input type="hidden" name="vault_id" value="<?php echo cv_ref($revealedId, 'vault');?>">
@@ -2529,7 +2497,7 @@ elseif ($action === 'invite_cancel') {
             <div><label class="fl" for="rkcur">Your current keyword</label><div class="field"><input id="rkcur" name="keyword" type="password" placeholder="the one you just used" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div></div>
             <div><label class="fl" for="rknew">Your new keyword</label><div class="field"><input id="rknew" name="new_keyword" type="password" placeholder="needs ~<?php echo (int)MIN_KEYSLOT_BITS;?>+ bits" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false"></div></div>
           </div>
-          <div class="row" style="margin-top:12px"><button class="btn btn-ghost" type="submit" data-busytext="Changing&hellip;" style="padding:11px 18px;font-size:11px"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M4 4v6h6M20 20v-6h-6"/><path d="M20 9a8 8 0 0 0-14-3M4 15a8 8 0 0 0 14 3"/></svg> Change my keyword</button></div>
+          <div class="row" style="margin-top:12px"><button class="btn btn-ghost" type="submit" disabled data-busytext="Changing&hellip;" style="padding:11px 18px;font-size:11px"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M4 4v6h6M20 20v-6h-6"/><path d="M20 9a8 8 0 0 0-14-3M4 15a8 8 0 0 0 14 3"/></svg> Change my keyword</button></div>
           <div class="hint" style="margin-top:10px">This changes only <b>your own</b> way in. The vault's contents are untouched, and the owner and anyone else with access keep their own keywords.</div>
         </form>
         <?php else: ?>
@@ -2560,7 +2528,8 @@ elseif ($action === 'invite_cancel') {
       <?php if($activeTab==='create' && $msg): ?><div class="banner ok"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M20 6 9 17l-5-5"/></svg><span><?php echo h($msg);?></span></div><?php endif; ?>
       <?php if($activeTab==='create' && $err): ?><div class="banner bad"><svg viewBox="0 0 24 24" stroke-width="2"><path d="M12 8v5M12 16.5v.5"/><circle cx="12" cy="12" r="9"/></svg><span><?php echo h($err);?></span></div><?php endif; ?>
       <p class="lead">Create a new vault. Everything is encrypted <b>server-side</b> before it reaches the database.</p>
-      <form method="POST" action="" autocomplete="off" id="createForm" data-cv-validate="validateCreate">
+      <!-- 2026-12-07 (PQ 3c): data-cv-validate removed - the in-browser create script runs validateCreate() itself. -->
+      <form method="POST" action="" autocomplete="off" id="createForm">
         <input type="hidden" name="action" value="create">
         <?php echo cv_csrf_field();?>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
@@ -2590,12 +2559,13 @@ elseif ($action === 'invite_cancel') {
           <div class="slot pin"><span class="idx">PIN</span><input type="password" name="pin" placeholder="PIN (optional)" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
           <div class="slot pass"><span class="idx">PASS</span><input type="password" name="pass" placeholder="Passphrase / 25th word (optional)" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
         </div>
-        <div class="row" style="margin-top:20px"><button class="btn btn-primary" type="submit" data-busytext="Encrypting…"><svg viewBox="0 0 24 24" stroke-width="1.8"><rect x="4" y="10.5" width="16" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg> Encrypt &amp; store</button><button class="btn btn-ghost" type="button" data-cv="clearAll">Clear all</button></div>
+        <div class="row" style="margin-top:20px"><button class="btn btn-primary" type="submit" disabled data-busytext="Encrypting…"><svg viewBox="0 0 24 24" stroke-width="1.8"><rect x="4" y="10.5" width="16" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg> Encrypt &amp; store</button><button class="btn btn-ghost" type="button" data-cv="clearAll">Clear all</button></div>
       </form>
       <div class="factlist">
         <div class="lh"><svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="1.6"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/></svg> no-trace guarantees</div>
         <ul>
-          <li><svg viewBox="0 0 24 24" stroke-width="1.8"><path d="M20 6 9 17l-5-5"/></svg><span><b>Keyword is never stored.</b> Used once to derive the key with <span class="m">PBKDF2 · 100k</span>, then discarded.</span></li>
+          <!-- 2026-12-07 (PQ 3f): was "PBKDF2 · 100k" (out of date) and implied server-side use -->
+          <li><svg viewBox="0 0 24 24" stroke-width="1.8"><path d="M20 6 9 17l-5-5"/></svg><span><b>Keyword never leaves this browser.</b> Used here to derive the key with <span class="m">PBKDF2 · 450k</span>, then discarded.</span></li>
           <li><svg viewBox="0 0 24 24" stroke-width="1.8"><path d="M20 6 9 17l-5-5"/></svg><span><b>Seed encrypted with <span class="m">AES-256-GCM</span></b>, random salt + nonce per vault. Wrong keyword fails cleanly — no oracle.</span></li>
           <li><svg viewBox="0 0 24 24" stroke-width="1.8"><path d="M20 6 9 17l-5-5"/></svg><span><b>Database sees ciphertext only.</b> Plaintext never appears in a database query.</span></li>
           <li><svg viewBox="0 0 24 24" stroke-width="1.8"><path d="M20 6 9 17l-5-5"/></svg><span><b>No browser residue.</b> <span class="m">POST</span> only, <span class="m">no-store</span> headers, autofill off, fields wiped on leave.</span></li>
@@ -2803,22 +2773,78 @@ elseif ($action === 'invite_cancel') {
   (function(){const f=document.getElementById('editForm');if(f)f.addEventListener('input',cvKeep);})();
 
   // ---- the AJAX unlock itself ----
+  /* 2026-12-07 (PQ 3a): the keyword is turned into a key HERE, in the browser, and never sent.
+     1) unlock_params gives this keyslot's salt + iteration count;
+     2) CVCrypto derives the KEK and authkey (one PBKDF2 run) - only the authkey is posted;
+     3) unlock_open returns the wrapped keyslot + ciphertext only if the authkey checks out;
+     4) the data key is unwrapped and the phrase decrypted here, then both keys are zeroed.
+     A keyslot that is not enrolled yet (or a format-1 vault) takes the old route ONE last time -
+     that request carries the keyword and the server enrolls the slot. Recorded traffic from the
+     new route holds nothing a database copy would not already hold. */
   (function(){
-    var uf=document.getElementById('unlockForm'); if(!uf) return;
+    var uf=document.getElementById('unlockForm'); if(!uf) return; uf.querySelector('button[type="submit"]').disabled=false;   // 2026-12-07 (PQ 3f): rendered disabled; JS-only
+    var C=window.CVCrypto;
+    function post(fields){
+      var b=new URLSearchParams();
+      b.set('cvt',uf.querySelector('input[name="cvt"]').value);
+      b.set('vault_id',uf.querySelector('input[name="vault_id"]').value);
+      b.set('ajax','1');
+      for(var k in fields) b.set(k,fields[k]);
+      return fetch('',{method:'POST',body:b,cache:'no-store'}).then(function(r){ return r.json(); });
+    }
+    function rec(r){ return {nonce:C.fromB64(r.nonce),tag:C.fromB64(r.tag),ct:C.fromB64(r.ct)}; }
+    // same words as the server-side notice in the unlock handler
+    function weakNotice(bits,shared){
+      if(bits>=CV_MIN) return null;
+      return 'Your keyword measures about '+bits+' bits. New keywords now need ~'+CV_MIN+'. '
+        +(shared
+          ? 'Because other people can open this vault, changing your keyword here does not retire the old one. To replace it properly, remove the other people from this vault, set a strong new keyword, then invite them back.'
+          : 'Use Edit and set a strong new keyword - on this vault that fully replaces the old one, which will stop opening it.');
+    }
     uf.addEventListener('submit',function(e){
       e.preventDefault();
       var btn=uf.querySelector('button[type="submit"]');
       var kwEl=document.getElementById('uk');
       if(!kwEl || !kwEl.value){ cvBanner('bad','Enter a keyword.'); if(kwEl)kwEl.focus(); return; }
+      if(!C || !window.crypto || !crypto.subtle){ cvBanner('bad','This browser cannot decrypt locally. Use a current browser over HTTPS.'); return; }
       if(window.cvBusy)cvBusy(btn,'Decrypting\u2026');
-      var body=new URLSearchParams(new FormData(uf)); body.set('ajax','1');
-      fetch('',{method:'POST',body:body,cache:'no-store'})
-        .then(function(r){ return r.json(); })
-        .then(function(j){
-          if(window.cvIdle)cvIdle(btn);
-          kwEl.value='';                                   // the keyword leaves the page at once
-          var c=document.getElementById('unlockmsg'); if(c)c.innerHTML='';
-          if(!j || !j.ok){ cvBanner('bad',(j&&j.err)||'Could not open that vault.'); kwEl.focus(); return; }
+      var kw=kwEl.value, bits=cvEntropy(kw);
+      kwEl.value='';                                       // the keyword leaves the page at once
+      function settle(){ if(window.cvIdle)cvIdle(btn); var c=document.getElementById('unlockmsg'); if(c)c.innerHTML=''; }
+      function fail(m){ kw=''; settle(); cvBanner('bad',m||'Could not open that vault.'); kwEl.focus(); }
+      post({action:'unlock_params'}).then(async function(p){
+        if(!p || !p.ok){ fail(p&&p.err); return; }
+        // 2026-12-07: a keyslot from before in-browser encryption (or a format-1 vault) needs the server's
+        //   one-time upgrade: the keyword is sent ONCE to unlock_upgrade, which enrolls it and returns only
+        //   ok/error; then the vault is opened the normal keyword-free way below. If the server has the
+        //   route switched off, nothing is sent and the vault explains itself.
+        var upgradeMsg='';
+        if(!p.enrolled){
+          if(!p.upgrade_route){
+            fail(p.old_format
+              ? 'This vault uses an old format. Ask the administrator to enable the one-time upgrade, then open it again. Nothing was sent.'
+              : 'This vault needs a one-time upgrade. Ask the administrator to enable it, then open it again. Nothing was sent.');
+            return;
+          }
+          var u=await post({action:'unlock_upgrade',keyword:kw});
+          if(!u || !u.ok){ fail(u&&u.err); return; }
+          upgradeMsg=u.msg||'';
+          p=await post({action:'unlock_params'});
+          if(!p || !p.ok || !p.enrolled){ fail((p&&p.err)||'Could not finish the one-time upgrade. Try again.'); return; }
+        }
+        var keys=await C.slotKeys(kw,C.fromB64(p.salt),p.iter); kw='';
+        if(!keys){ fail(); return; }
+        var o=await post({action:'unlock_open',authkey:C.toB64(keys.authkey)});
+        if(!o || !o.ok){ keys.kek.fill(0); fail(o&&o.err); return; }
+        var dek=await C.unwrapWithKek(rec(o.slot),keys.kek); keys.kek.fill(0);
+        var pt=dek ? await C.decryptDek(rec(o.body),dek) : null; if(dek) dek.fill(0);
+        var d=null; try{ d=pt ? JSON.parse(pt) : null; }catch(x){} pt=null;
+        if(!d || !Array.isArray(d.w)){ fail('The vault could not be decrypted in this browser. Nothing was changed.'); return; }
+        settle();
+        showSeed({words:d.w.map(String),pin:String(d.pin||''),pass:String(d.pass||''),notice:weakNotice(bits,o.shared),msg:upgradeMsg});
+      }).catch(function(){ kw=''; settle(); cvBanner('bad','Network error - nothing was revealed. Try again.'); });
+    });
+    function showSeed(j){
           CV_SEED={words:j.words||[],pin:j.pin||'',pass:j.pass||''};
           cvBuildGrid(CV_SEED);
           masked=true; applyMask(true);
@@ -2831,14 +2857,12 @@ elseif ($action === 'invite_cancel') {
           cvStart();
           if(j.msg)    cvBanner('ok',j.msg);
           if(j.notice) cvNotice(j.notice);
-        })
-        .catch(function(){ if(window.cvIdle)cvIdle(btn); cvBanner('bad','Network error - nothing was revealed. Try again.'); });
-    });
+    }
   })();
 
   // 2026-09-01: save edits via AJAX so validation errors show INLINE (no reload, no lost edits)
   (function(){
-    const ef=document.getElementById('editForm'); if(!ef) return;
+    const ef=document.getElementById('editForm'); if(!ef) return; ef.querySelector('button[type="submit"]').disabled=false;   // 2026-12-07 (PQ 3f): rendered disabled; JS-only
     function em(msg,ok){ const e=document.getElementById('editmsg'); if(!e)return; e.textContent=msg; e.className='banner '+(ok?'ok':'bad'); e.style.display='flex'; }
     function editDone(){ var w=[],f=cvFlds();
       for(var i=0;i<f.length;i++){ if(i<f.length-2) w.push(f[i].value); f[i].readOnly=true; }
@@ -2852,11 +2876,155 @@ elseif ($action === 'invite_cancel') {
       if(ws.some(i=>!i.value.trim())){ em('Every word slot must be filled.',false); return; }
       const nk=document.getElementById('enk'); const nkv=nk?nk.value:'';
       if(nkv){ var nb=cvEntropy(nkv); if(nb<CV_MIN){ em('That new keyword is too weak (~'+nb+' bits; needs ~'+CV_MIN+'). Nothing was changed.',false); nk.focus(); return; } }
-      const body=new URLSearchParams(new FormData(ef)); body.set('ajax','1');
+      /* 2026-12-07 (PQ 3b): encrypt HERE and send only ciphertext + keyword proofs. The checks the
+         server used to make on the plaintext (seed_normalise, lengths, PIN/passphrase caps) are made
+         here instead - same rules, same messages; the server still enforces the exact padded size.
+         Modes: no new keyword -> 'body'; new keyword + sole holder -> 'rotate' (new data key, old
+         keyword fully retired); new keyword + shared -> 'rewrap' (others keep access). The server
+         locks the keyslot count and refuses a mode that does not match it. Not enrolled yet -> the
+         old update request one last time. */
+      const C=window.CVCrypto, SEED_LENS=<?php echo json_encode(SEED_LENGTHS);?>, ITER=<?php echo (int)VAULT_ITER;?>;
+      const words=ws.map(i=>i.value.trim()); while(words.length && words[words.length-1]==='') words.pop();
+      const pin=((ef.querySelector('[name="pin"]')||{}).value||'').trim(), pass=((ef.querySelector('[name="pass"]')||{}).value||'').trim();
+      const blen=s=>new TextEncoder().encode(s).length;
+      if(!SEED_LENS.includes(words.length)){ em('A recovery phrase must be '+SEED_LENS.join(', ')+' words - this one has '+words.length+'.',false); return; }
+      if(blen(pin)>128){ em('PIN is too long (max 128 characters). Nothing was changed.',false); return; }
+      if(blen(pass)>512){ em('Passphrase is too long (max 512 characters). Nothing was changed.',false); return; }
+      if(!C || !window.crypto || !crypto.subtle){ em('This browser cannot encrypt locally. Use a current browser over HTTPS.',false); return; }
+      const cvt=ef.querySelector('input[name="cvt"]').value, vref=ef.querySelector('input[name="vault_id"]').value;
+      const vname=((ef.querySelector('[name="vname"]')||{}).value||'');
+      if(k)k.value=''; if(nk)nk.value='';                 // keywords leave the form at once
+      function post(fields){
+        const b=new URLSearchParams({cvt:cvt,vault_id:vref,ajax:'1'});
+        for(const [key,val] of Object.entries(fields)) Array.isArray(val) ? val.forEach(x=>b.append(key,x)) : b.set(key,val);
+        return fetch('',{method:'POST',body:b,cache:'no-store'}).then(r=>r.json());
+      }
+      const rec=r=>({nonce:C.fromB64(r.nonce),tag:C.fromB64(r.tag),ct:C.fromB64(r.ct)});
+      const eq=(a,b)=>a&&b&&a.length===b.length&&a.every((x,i)=>x===b[i]);
       const sbtn=ef.querySelector('button[type="submit"]');
       if(window.cvBusy)cvBusy(sbtn,'Saving\u2026');
       em('Saving…',true);
-      fetch('',{method:'POST',body:body}).then(r=>r.json()).then(j=>{ if(window.cvIdle)cvIdle(sbtn); if(j&&j.ok){ if(typeof toast==='function')toast(j.msg||'Saved.',true); if(typeof cvKeep==='function')cvKeep(); editDone(); } else em((j&&j.err)||'Could not save.',false); }).catch(()=>{ if(window.cvIdle)cvIdle(sbtn); em('Network error — try again.',false); });
+      function finish(j){ if(window.cvIdle)cvIdle(sbtn); if(j&&j.ok){ if(typeof toast==='function')toast(j.msg||'Saved.',true); if(typeof cvKeep==='function')cvKeep(); editDone(); } else em((j&&j.err)||'Could not save.',false); }
+      (async function(){
+        const p=await post({action:'unlock_params'});
+        if(!p || !p.ok){ finish(p); return; }
+        if(!p.enrolled){ finish({ok:false,err:'This vault cannot be changed in the browser. Nothing was sent.'}); return; }   // 2026-12-07 (PQ 3f): no keyword fallback
+        const keys=await C.slotKeys(kw,C.fromB64(p.salt),p.iter);
+        if(!keys){ finish({ok:false,err:'This page has gone stale. Reload it and try again - nothing was changed.'}); return; }   // 2026-12-07 (pre-push review)
+        const o=await post({action:'unlock_open',authkey:C.toB64(keys.authkey)});
+        if(!o || !o.ok){ keys.kek.fill(0); finish({ok:false,err:(o&&o.err)||'Wrong keyword — cannot update this vault.'}); return; }
+        const dek=await C.unwrapWithKek(rec(o.slot),keys.kek); keys.kek.fill(0);
+        if(!dek){ finish({ok:false,err:'Could not read this vault. Nothing was changed.'}); return; }
+        const mode=nkv ? (o.shared ? 'rewrap' : 'rotate') : 'body';
+        const dekOut=(mode==='rotate') ? C.newDek() : dek;
+        const payload=JSON.stringify({w:words,pin:pin,pass:pass});
+        const b=await C.encryptDek(payload,dekOut);
+        if(!b || await C.decryptDek(b,dekOut)!==payload){ dek.fill(0); dekOut.fill(0); finish({ok:false,err:'Update self-check failed; nothing changed.'}); return; }
+        const f={action:'save_v2',authkey:C.toB64(keys.authkey),mode:mode,nonce:C.toB64(b.nonce),tag:C.toB64(b.tag),ct:C.toB64(b.ct),vname:vname};
+        if(mode!=='body'){
+          const w=await C.wrap(dekOut,nkv,ITER);
+          const chk=w ? await C.slotKeys(nkv,w.salt,w.iter) : null;     // self-check the new keyslot
+          const back=chk ? await C.unwrapWithKek(w,chk.kek) : null; if(chk) chk.kek.fill(0);
+          if(!w || !eq(back,dekOut) || !eq(chk.authkey,w.authkey)){ dek.fill(0); dekOut.fill(0); finish({ok:false,err:'Update self-check failed; nothing changed.'}); return; }
+          Object.assign(f,{slot_iter:String(w.iter),slot_salt:C.toB64(w.salt),slot_nonce:C.toB64(w.nonce),slot_tag:C.toB64(w.tag),slot_ct:C.toB64(w.ct),new_authkey:C.toB64(w.authkey)});
+          const s=await post({action:'kw_salts'});           // "does the new keyword also open another vault?"
+          f['collide_v[]']=[]; f['collide_a[]']=[];   // 2026-12-07 (pre-push review): [] names, or PHP keeps only the LAST entry
+          for(const x of ((s&&s.slots)||[])){ const kx=await C.slotKeys(nkv,C.fromB64(x.salt),x.iter); if(kx){ kx.kek.fill(0); f['collide_v[]'].push(x.ref); f['collide_a[]'].push(C.toB64(kx.authkey)); } }
+        }
+        dek.fill(0); dekOut.fill(0);
+        finish(await post(f));
+      })().catch(()=>{ if(window.cvIdle)cvIdle(sbtn); em('Network error — try again.',false); });
+    });
+  })();
+
+  /* 2026-12-07 (PQ 3c): create the vault HERE. The browser builds a finished format-2 vault - new data
+     key, padded ciphertext, owner keyslot, its authkey - so the keyword and the phrase never leave
+     this page, and the vault opens keyword-free on its first unlock. Same checks as before:
+     validateCreate() (match, strength, length, gaps) plus the PIN / passphrase / name limits the
+     server used to apply to the plaintext. On any failure the typed words stay in the form. */
+  (function(){
+    const cf=document.getElementById('createForm'); if(!cf) return; cf.querySelector('button[type="submit"]').disabled=false;   // 2026-12-07 (PQ 3f): rendered disabled; JS-only
+    const C=window.CVCrypto, ITER=<?php echo (int)VAULT_ITER;?>, NAME_RE=/^[\p{L}\p{N} ._\-]{1,40}$/u;
+    const eq=(a,b)=>a&&b&&a.length===b.length&&a.every((x,i)=>x===b[i]);
+    const blen=s=>new TextEncoder().encode(s).length;
+    cf.addEventListener('submit',function(e){
+      e.preventDefault();
+      if(cf.dataset.cvbusy) return;                       // Enter-key repeat while working
+      if(typeof validateCreate==='function' && !validateCreate()) return;
+      const n=cvWordCount();
+      const words=[...cf.querySelectorAll('#cseed input[name="w[]"]')].slice(0,n).map(i=>i.value.trim());
+      const pin=((cf.querySelector('[name="pin"]')||{}).value||'').trim(), pass=((cf.querySelector('[name="pass"]')||{}).value||'').trim();
+      const vname=((document.getElementById('vn')||{}).value||'').trim();
+      if(blen(pin)>128){ toast('PIN is too long (max 128 characters).',false); return; }
+      if(blen(pass)>512){ toast('Passphrase is too long (max 512 characters).',false); return; }
+      if(vname!=='' && !NAME_RE.test(vname)){ toast('Vault name: up to 40 letters, numbers, spaces, dots, dashes.',false); return; }
+      if(!C || !window.crypto || !crypto.subtle){ toast('This browser cannot encrypt locally. Use a current browser over HTTPS.',false); return; }
+      const kw=document.getElementById('ck').value, cvt=cf.querySelector('input[name="cvt"]').value;
+      const btn=cf.querySelector('button[type="submit"]');
+      cf.dataset.cvbusy='1'; if(window.cvBusy)cvBusy(btn,'Encrypting…');
+      function post(fields){
+        const b=new URLSearchParams({cvt:cvt,ajax:'1'});
+        for(const [key,val] of Object.entries(fields)) Array.isArray(val) ? val.forEach(x=>b.append(key,x)) : b.set(key,val);
+        return fetch('',{method:'POST',body:b,cache:'no-store'}).then(r=>r.json());
+      }
+      function fail(m){ delete cf.dataset.cvbusy; if(window.cvIdle)cvIdle(btn); toast(m||'Could not store vault.',false); }
+      (async function(){
+        const dek=C.newDek(), payload=JSON.stringify({w:words,pin:pin,pass:pass});
+        const b=await C.encryptDek(payload,dek);
+        if(!b || await C.decryptDek(b,dek)!==payload){ dek.fill(0); fail('Encryption self-check failed. Nothing was stored.'); return; }
+        const w=await C.wrap(dek,kw,ITER);
+        const chk=w ? await C.slotKeys(kw,w.salt,w.iter) : null;          // self-check the keyslot
+        const back=chk ? await C.unwrapWithKek(w,chk.kek) : null; if(chk) chk.kek.fill(0);
+        if(!w || !eq(back,dek) || !eq(chk.authkey,w.authkey)){ dek.fill(0); fail('Encryption self-check failed. Nothing was stored.'); return; }
+        dek.fill(0);
+        const f={action:'create_v2',vname:vname,nonce:C.toB64(b.nonce),tag:C.toB64(b.tag),ct:C.toB64(b.ct),
+                 slot_iter:String(w.iter),slot_salt:C.toB64(w.salt),slot_nonce:C.toB64(w.nonce),slot_tag:C.toB64(w.tag),slot_ct:C.toB64(w.ct),
+                 new_authkey:C.toB64(w.authkey),'collide_v[]':[],'collide_a[]':[]};   // 2026-12-07 (pre-push review): [] names, or PHP keeps only the LAST entry
+        const s=await post({action:'kw_salts',vault_id:'0'});     // "does this keyword also open another vault?"
+        for(const x of ((s&&s.slots)||[])){ const kx=await C.slotKeys(kw,C.fromB64(x.salt),x.iter); if(kx){ kx.kek.fill(0); f['collide_v[]'].push(x.ref); f['collide_a[]'].push(C.toB64(kx.authkey)); } }
+        const j=await post(f);
+        if(!j || !j.ok){ fail(j&&j.err); return; }
+        if(typeof cvWipeAllInputs==='function') cvWipeAllInputs();
+        location.replace(location.pathname);                     // the one-shot message shows the result
+      })().catch(function(){ fail('Network error - nothing was stored. Try again.'); });
+    });
+  })();
+
+  /* 2026-12-07 (PQ 3e): a guest changes THEIR OWN keyword here. The current keyword is proved with an
+     authkey, the data key unwrapped, then re-wrapped under the new keyword - only this one keyslot
+     changes. Neither keyword is sent. Not enrolled yet -> the form posts the old way, once. */
+  (function(){
+    const f=document.getElementById('rkForm'); if(!f) return; f.querySelector('button[type="submit"]').disabled=false;   // 2026-12-07 (PQ 3f): rendered disabled; JS-only
+    const C=window.CVCrypto, ITER=<?php echo (int)VAULT_ITER;?>, E=n=>f.elements[n];
+    const eq=(a,b)=>a&&b&&a.length===b.length&&a.every((x,i)=>x===b[i]);
+    f.addEventListener('submit',function(e){
+      e.preventDefault(); if(f.dataset.cvbusy) return;    // 2026-12-07 (PQ 3f): no old-way post any more
+      if(typeof validateRekey==='function' && !validateRekey()) return;
+      if(!C || !window.crypto || !crypto.subtle){ toast('This browser cannot encrypt locally. Use a current browser over HTTPS.',false); return; }
+      const cur=E('keyword').value, nw=E('new_keyword').value;
+      const btn=f.querySelector('button[type="submit"]');
+      f.dataset.cvbusy='1'; if(window.cvBusy)cvBusy(btn,'Changing…');
+      function post(o){ const b=new URLSearchParams({cvt:E('cvt').value,vault_id:E('vault_id').value,ajax:'1'}); for(const k in o) b.set(k,o[k]);
+        return fetch('',{method:'POST',body:b,cache:'no-store'}).then(r=>r.json()); }
+      function fail(m){ delete f.dataset.cvbusy; if(window.cvIdle)cvIdle(btn); toast(m||'Could not change your keyword.',false); }
+      (async function(){
+        const p=await post({action:'unlock_params'}); if(!p || !p.ok){ fail(p&&p.err); return; }
+        if(!p.enrolled){ fail('This vault cannot be changed in the browser. Nothing was sent.'); return; }   // 2026-12-07 (PQ 3f): no keyword fallback
+        const keys=await C.slotKeys(cur,C.fromB64(p.salt),p.iter);
+        if(!keys){ fail('This page has gone stale. Reload it and try again - nothing was changed.'); return; }   // 2026-12-07 (pre-push review)
+        const o=await post({action:'unlock_open',authkey:C.toB64(keys.authkey)});
+        if(!o || !o.ok){ keys.kek.fill(0); fail((o&&o.err)||'Wrong keyword - nothing was changed.'); return; }
+        const dek=await C.unwrapWithKek({nonce:C.fromB64(o.slot.nonce),tag:C.fromB64(o.slot.tag),ct:C.fromB64(o.slot.ct)},keys.kek); keys.kek.fill(0);
+        if(!dek){ fail(); return; }
+        const w=await C.wrap(dek,nw,ITER), chk=w ? await C.slotKeys(nw,w.salt,w.iter) : null, back=chk ? await C.unwrapWithKek(w,chk.kek) : null;
+        if(chk) chk.kek.fill(0);
+        if(!w || !eq(back,dek) || !eq(chk.authkey,w.authkey)){ dek.fill(0); fail('Self-check failed; nothing was changed.'); return; }
+        dek.fill(0);
+        const j=await post({action:'rekey_v2',authkey:C.toB64(keys.authkey),slot_iter:String(w.iter),slot_salt:C.toB64(w.salt),slot_nonce:C.toB64(w.nonce),
+                            slot_tag:C.toB64(w.tag),slot_ct:C.toB64(w.ct),new_authkey:C.toB64(w.authkey)});
+        if(!j || !j.ok){ fail(j&&j.err); return; }
+        E('keyword').value=''; E('new_keyword').value=''; location.replace(location.pathname);   // the one-shot message shows the result
+      })().catch(()=>fail('Network error - nothing was changed. Try again.'));
     });
   })();
 

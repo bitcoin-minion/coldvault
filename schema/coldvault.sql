@@ -112,6 +112,15 @@ CREATE TABLE IF NOT EXISTS `vault` (
 -- yields the key offline, so removal mints a NEW data key, re-encrypts the
 -- payload and re-wraps only the acting owner's slot — which invalidates every
 -- other slot by design.
+--
+-- 2026-12-07: auth_verifier. The keyword never reaches the server any more; the
+-- browser derives the key and sends a one-way proof of the keyword (authkey).
+-- This column stores HMAC(authkey, APP_KEY) and is checked before the wrapped key
+-- and the ciphertext are released, so guessing stays online and rate-limited.
+-- NULL means the keyslot predates this and has not been enrolled yet - see
+-- LEGACY_UPGRADE_ROUTE in public/config.php and UPGRADING.md. It adds no offline
+-- weakness: the wrapped key beside it is already an offline target at full PBKDF2
+-- cost, and the verifier is useless without APP_KEY as well.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `vault_keyslot` (
   `id`           int unsigned NOT NULL AUTO_INCREMENT,
@@ -123,6 +132,7 @@ CREATE TABLE IF NOT EXISTS `vault_keyslot` (
   `nonce`        varbinary(12) NOT NULL,
   `tag`          varbinary(16) NOT NULL,
   `wrapped_dek`  varbinary(64) NOT NULL,
+  `auth_verifier` varbinary(32) DEFAULT NULL,
   `created_at`   datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `last_used_at` datetime DEFAULT NULL,
   PRIMARY KEY (`id`),

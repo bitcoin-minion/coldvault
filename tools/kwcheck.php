@@ -4,6 +4,10 @@
  * 2026-09-04: prepared for public release (MIT).
  * 2026-09-02: created on request - a dependency-free copy of the app's strength
  *   estimator so keywords can be audited on a separate machine.
+ * 2026-12-07: the app now enforces the floor IN THE BROWSER (the server never sees the
+ *   keyword), so this is a copy of that browser estimator; tools/parity-check.php proves
+ *   the two agree. Comments below that speak of "the server" scoring a keyword describe
+ *   the server-side estimator that existed until then.
  *
  * Single file. No includes, no database, no network, no config. Copy it anywhere
  * with PHP 7.0+ and run it.

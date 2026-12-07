@@ -2,6 +2,10 @@
 // public/crypto.php
 // 2026-09-01: Coldvault crypto helpers (created).
 // 2026-09-04: prepared for public release (MIT).
+// 2026-12-07: encryption now happens in the BROWSER (cvcrypto.js) - the keyword and the phrase never
+//   reach the server in normal operation. The functions below are used only by the one-time transition
+//   route for data from older versions (LEGACY_UPGRADE_ROUTE in config.php), plus v_authkey() which
+//   computes the same keyword proof the browser sends, so that route can enroll a keyslot.
 //   New scheme: PBKDF2-HMAC-SHA256 -> AES-256-GCM (authenticated).
 // All functions are pure (no I/O). Plaintext is handled here and never sent to the database.
 // 2026-09-01: comment wording only — refer to the database generically (no vendor name).
@@ -28,6 +32,14 @@ function v_derive($keyword, $salt, $iter) {
     $iter = (int)$iter;
     if ($iter < 1 || $iter > VAULT_ITER_MAX || !is_string($salt) || $salt === '') return false;
     return hash_pbkdf2('sha256', $keyword, $salt, $iter, 32, true);
+}
+
+// 2026-12-07: the keyword proof the browser sends instead of the keyword. Byte-identical to
+//   cvcrypto.js authKey(): HMAC-SHA256 keyed with the KEK over a fixed label. One-way, so it never
+//   reveals the KEK. Used server-side only by the one-time transition route.
+function v_authkey($kek) {
+    if (!is_string($kek) || strlen($kek) !== 32) return false;
+    return hash_hmac('sha256', 'coldvault-auth-v1', $kek, true);
 }
 
 // Encrypt a plaintext string. Returns [iter, salt, nonce, tag, ct] (all raw bytes).

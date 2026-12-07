@@ -297,9 +297,13 @@ sudo apachectl configtest && sudo systemctl reload httpd
 
 ## 8. Get an HTTPS certificate
 
-The app **refuses to serve over plain HTTP**. The keyword is the encryption key; over
-cleartext anyone on the network path reads it, and with it the recovery phrase. This is
-enforced in `public/config.php`, not merely suggested.
+The app **refuses to serve over plain HTTP**. Your keyword and phrase never leave the
+browser, but your sign-in codes, authenticator setup and session cookie do — and, above
+all, the page code itself does: over cleartext anyone on the network path could swap in
+code that captures your keyword. This is enforced in `public/config.php`, not merely
+suggested. If your web server can offer the post-quantum key exchange `X25519MLKEM768`
+(OpenSSL 3.5 or later, or a front end such as Caddy), enable it — see SECURITY.md,
+residual risk 11.
 
 ```bash
 sudo certbot --apache -d vault.example.com

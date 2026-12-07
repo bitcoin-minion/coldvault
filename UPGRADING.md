@@ -20,6 +20,90 @@ followed by a date, for example `2026-09-08`. Compare that with the newest entry
 
 ---
 
+## In-browser encryption (2026-12-07)
+
+The browser now does all of the cryptography: your keyword and your phrase never reach the
+server. It replaces `public/index.php`, `public/config.php` and `public/crypto.php`, adds
+`public/cvcrypto.js`, updates `tools/parity-check.php`, and adds `tools/upgrade-status.php`.
+See [CHANGELOG.md](CHANGELOG.md) for what changed and why.
+
+| | |
+|---|---|
+| Database change needed? | **Yes — one new column.** Run the statement below *before* copying in the new files. |
+| New setting? | **Yes, in `public/config.php`: `LEGACY_UPGRADE_ROUTE`.** It ships **off**. Turn it on only if this instance holds vaults made before this release (see below). |
+| Do I have to re-enter my `APP_KEY`? | **No.** Never re-generate it — the new keyslot verifiers are bound to it. |
+| One-off step? | **Yes, if you are carrying data forward:** every user opens each of their vaults once, then you switch the setting back off. |
+
+### 1. Add the column (before deploying the files)
+
+```sql
+ALTER TABLE vault_keyslot ADD COLUMN auth_verifier VARBINARY(32) NULL DEFAULT NULL AFTER wrapped_dek;
+```
+
+Safe on its own: the previous release names every column it reads and writes, so it ignores
+the new one. Take a database backup first anyway.
+
+### 2. Deploy the files
+
+Copy in the four files listed above. Keep your `public/config.php` edits if you made any:
+the only change to it is that `VAULT_AUTO_UPGRADE` is replaced by `LEGACY_UPGRADE_ROUTE`.
+(If you keep your old `config.php` as it is, the setting is simply treated as off.)
+
+**Pending invites do not carry over.** An invite created before this release was stored under a
+fingerprint the new code cannot match, so its code stops working - the person gets *"No open
+invite matches that code"*. Before or after deploying, have owners cancel any invite that has
+not been used yet and create a new one; unused old invites also disappear by themselves when
+they expire (`INVITE_TTL_HOURS`, 72 hours by default). Shared access that was already
+accepted is not affected.
+
+### 3. Carrying vaults forward? Enable the one-time upgrade
+
+A keyslot made before this release has no verifier, so the browser cannot prove a keyword to
+it yet, and a vault from the oldest versions may still be in format 1. Both need the server
+to see the keyword **once**:
+
+1. Set `define('LEGACY_UPGRADE_ROUTE', true);` in `public/config.php`.
+2. Ask every user to sign in and **open each of their vaults once**. The keyword is sent that
+   one time; the keyslot is enrolled (a format-1 vault is upgraded to format 2 first); the
+   phrase is **not** sent back — the browser then opens the vault the normal way. The user
+   sees *"Done: from now on your keyword stays in this browser…"*.
+3. Check progress — it lists, per account, what is still waiting:
+
+   ```bash
+   php tools/upgrade-status.php
+   ```
+
+4. When it reports **nothing left** (exit code 0), set `LEGACY_UPGRADE_ROUTE` back to
+   `false`. From then on no request to this server can carry a keyword.
+
+Fresh installs, and instances whose vaults were all created after this release, skip
+step 3 entirely: every new keyslot is enrolled at birth.
+
+While the setting is off, a vault that still needs the upgrade simply says so when opened —
+nothing is sent. Turning it on later still works.
+
+### 4. Optional, recommended: post-quantum TLS
+
+Phrases and keywords no longer depend on TLS, but sign-in and your authenticator setup still
+do. If your web server can offer the `X25519MLKEM768` key exchange (OpenSSL 3.5 or later, or
+a front end with its own TLS stack such as Caddy), enable it, then **re-pair your
+authenticator and regenerate your backup codes** in Account security. See SECURITY.md,
+residual risk 11.
+
+### If you need to go back
+
+Restore the previous release's files **and** clear the verifiers:
+
+```sql
+UPDATE vault_keyslot SET auth_verifier = NULL;
+```
+
+The previous release changes keyslots without touching that column, so if you later came
+forward again, a stale verifier would make the new release refuse a *correct* keyword. Clearing
+them means everyone simply opens their vaults once more through the upgrade route.
+
+---
+
 ## The second-review release (2026-09-08, later than the one below)
 
 A second independent security review. It replaces `public/index.php`, `public/auth.php`,

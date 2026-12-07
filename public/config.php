@@ -91,19 +91,19 @@ unset($cv_base);
 define('VAULT_ITER', 450000);
 
 // ============================================================================
-// Transparent upgrade of format-1 vaults to the envelope scheme (format 2),
-// which is what makes shared keywords possible. When true, the next successful
-// unlock of a format-1 vault migrates it inside a transaction: the new blob is
-// self-checked AND read back through the real format-2 path before commit, so
-// any failure rolls back and the vault simply stays format 1, fully usable.
-// Reading a vault never requires this flag.
-//
-// Note the migration is NOT undone by reverting the code — older code cannot
-// read a format-2 row. To go back you would need a database backup as well.
-// A fresh install creates format-2 vaults from the start, so this only matters
-// if you are carrying data forward.
+// 2026-12-07: LEGACY_UPGRADE_ROUTE replaces VAULT_AUTO_UPGRADE.
+// Since 2026-12-07 the keyword and the phrase never reach the server: the browser
+// derives the key, and the server only checks a one-way proof of the keyword
+// against a per-keyslot verifier. Keyslots made by an older version have no
+// verifier yet, and older vaults may still be format 1 - neither can be opened
+// that way until the server has seen the keyword ONCE.
+// Switch this on ONLY if you are carrying data forward. Each user then opens each
+// of their vaults once: the keyword is sent that one time, the keyslot is enrolled
+// (a format-1 vault is upgraded to format 2 first), and the phrase is never sent
+// back. Run   php tools/upgrade-status.php   until it reports nothing left, then
+// switch this off again. A fresh install never needs it. See UPGRADING.md.
 // ============================================================================
-define('VAULT_AUTO_UPGRADE', true);
+define('LEGACY_UPGRADE_ROUTE', false);
 
 // ============================================================================
 // Shared access via one-time invite codes.
@@ -181,7 +181,11 @@ if (!function_exists('imagecreatetruecolor') || !function_exists('imagettftext')
 // server-PERMISSIVE direction: "ÄÖÜÀÈÌÒÙäöüàèìòù" scored 81 bits on the server and 40 in the
 // browser, so the server accepted a keyword its own meter had refused as too weak.
 // ⚠️ A silent fallback here would restore exactly that bug on any host missing the extension, so
-// this fails closed instead. See cv_leet() in index.php, which is the one place it matters.
+// this fails closed instead.
+// 2026-12-07: since in-browser encryption the server never sees the keyword, so the server half of
+// the gate (cv_leet() and the PHP estimator) is gone and the web app itself no longer calls mbstring.
+// The requirement stays: tools/kwcheck.php and tools/parity-check.php need it, and keeping the install
+// requirements unchanged means an upgrade asks nothing new of the host.
 if (!function_exists('mb_strtolower')) { cv_unavailable(); }
 
 // ---------------------------------------------------------------------------
