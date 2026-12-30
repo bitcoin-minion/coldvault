@@ -225,23 +225,17 @@ moving the funds is the only real remedy. The UI states this rather than implyin
 The application stores **no client IP**. There is no address column and no per-visitor
 counter anywhere in the code, and the sign-up throttle stores timestamps only.
 
-WARNING - **one deliberate exception, added 2026-09-08, described here rather than buried.**
-`REMOTE_ADDR` is read in exactly one function, `cv_client_bucket()`, and never stored. It
-exists because a rate-limit budget keyed on a *username alone* is a denial of service:
-anyone who knew a username could keep its shared clock fresh and hold that account shut
-indefinitely. The escape hatch has to be capacity an attacker cannot spend, and client
-identity is the only honest candidate.
+Since 2026-12-30 the application does not read the client address at all. An earlier version
+did, in one place, to give each client its own small reserve of sign-in attempts. That reserve
+now belongs to a **browser that has signed in to the account before**, recognised by a cookie
+(`cvdev`) that lasts up to 180 days and stays after sign-out:
 
-What is kept is not an address. It is 16 bits of HMAC-SHA256 over the address, under a key
-derived from `APP_KEY` - which lives outside the database - that **rotates every hour**. So
-roughly 65,000 IPv4 addresses share each of the 65,536 possible values, two hours of buckets
-cannot be correlated, and the rows carrying it self-purge after an hour like every other row
-in that table. Somebody holding both the database *and* `APP_KEY` learns "one of about
-65,000 addresses", within a one-hour window.
-
-Key rotation, truncation to 16 bits, and the hourly purge are all load-bearing. If you
-change this, keep all three. `X-Forwarded-For` is deliberately **not** consulted: a client
-controls that header and could mint a fresh bucket per request, defeating the point.
+- It holds a random id, an expiry date and an HMAC under `APP_KEY`. It does not contain the
+  username.
+- It signs nobody in. Its only effect is that a known browser keeps its own reserve of attempts
+  when somebody else has used up the account's sign-in budget.
+- It stops working when the authenticator is re-paired or every other session is signed out.
+- It does show that Coldvault was used in that browser. Clear it if that matters to you.
 
 **No third-party requests, either.** Every asset is served from your own origin: the fonts
 are bundled as woff2 under `public/fonts/`, the CAPTCHA is generated locally, the QR code
@@ -322,7 +316,9 @@ Ranked by how much they should worry you.
    stays, because changing it would lock out everyone else. So someone holding an older copy
    of the database *and* the guest's old keyword can still read the vault. Retiring it
    completely means the owner removes access — which rotates the data key — and re-invites.
-   (An owner who is the vault's only holder gets a full rotation from Edit.)
+   (An owner who is the vault's only holder gets a full rotation from Edit. That protects
+   later edits. An older copy of the database still opens with the old keyword, as it was then:
+   if a keyword may have leaked, move the funds to a new wallet.)
 
 8. **The duplicate-keyword check is bounded.** When a keyword is *set*, your browser derives
    once per other vault you hold (up to 4; with more, the check is skipped) to warn you that

@@ -20,6 +20,14 @@ followed by a date, for example `2026-09-08`. Compare that with the newest entry
 
 ---
 
+## Sign-in limit (2026-12-30)
+
+Replace `public/auth.php` and `public/index.php` **together**: each needs the other's change.
+There is no database change, no new setting and no one-off step, and nobody is signed out. Each
+browser becomes a known one the next time somebody signs in with it.
+
+---
+
 ## In-browser encryption (2026-12-07)
 
 The browser now does all of the cryptography: your keyword and your phrase never reach the

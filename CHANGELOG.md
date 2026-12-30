@@ -6,6 +6,33 @@ There are no release tags yet, so each entry describes the state of `main` on th
 
 ---
 
+## 2026-12-30 - a sign-in limit that does not grow with the attacker
+
+No database change and no new setting. See [UPGRADING.md](UPGRADING.md).
+
+### Fixed
+
+- **The sign-in budget could be multiplied by using many addresses.** Once an account's hourly
+  budget was spent, each client address still had its own reserve, so one address got 60 guesses
+  an hour and a hundred got 6,000. A 6-digit code does not survive that. The reserve now belongs
+  to a browser that has signed in to the account before, recognised by a cookie that cannot be
+  forged or used for another account. Everyone else shares one clock per account.
+- **A backup code now skips that budget**, so a new browser can still get in while somebody is
+  spending it. The human check still applies.
+- **The message after changing a keyword was wrong.** It said the old keyword stopped working
+  even against an old copy. An older copy of the vault still opens with the old keyword, and the
+  message now says so. README.md made the same claim and is corrected.
+- **Generate on the invite page could offer a keyword the page then refused**, about once in
+  25,000 clicks, because it could repeat a word. It now draws seven different words.
+
+### Changed
+
+- **The application no longer reads the client address anywhere.** `cv_client_bucket()` is gone.
+- **One new cookie**, `cvdev`, stays for up to 180 days after signing in. See SECURITY.md,
+  Privacy, for what it holds.
+
+---
+
 ## 2026-12-07 - in-browser encryption: the keyword and the phrase never reach the server
 
 **Database change and a new setting - read [UPGRADING.md](UPGRADING.md) before deploying.**

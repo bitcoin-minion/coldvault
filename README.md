@@ -120,9 +120,9 @@ See [SECURITY.md](SECURITY.md) for the full threat model and the known residual 
   A per-account budget is not sufficient on its own, which took a second review to see: once
   the hourly allowance is spent, waiting on "time since the last attempt" means waiting on a
   clock *anyone* submitting that username can keep fresh. So attempts past the budget fall
-  through to a small **per-client reserve** an attacker cannot spend — see
-  [SECURITY.md](SECURITY.md) for how that client bucket is derived without recording an
-  address.
+  through to a small reserve that belongs to a **browser that has signed in to that account
+  before**, which an attacker cannot spend. A new browser can use a backup code instead. See
+  [SECURITY.md](SECURITY.md#privacy).
 
 **Sharing**
 - The owner issues a **one-time invite code** (~120 bits, 72-hour default TTL). Only its
@@ -141,7 +141,8 @@ See [SECURITY.md](SECURITY.md) for the full threat model and the known residual 
   keyslot is invalidated by design, and the confirmation page says so.
 - **Changing your keyword also rotates the key — when the vault is yours alone.** For a vault
   only you can open, setting a new keyword mints a new data key and re-encrypts, so the old
-  keyword stops working even for somebody holding an older copy of the rows. On a **shared**
+  keyword cannot open anything saved from then on. An older copy of the database still opens
+  with it, as it was then. On a **shared**
   vault it cannot: a new data key would invalidate everyone else's keyslot, and their keywords
   are not available to re-wrap with. There, the keyword change re-wraps only your own slot and
   the app tells you plainly that the old keyword still opens the vault — remove the others to

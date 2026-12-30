@@ -59,12 +59,10 @@ define('KW_THROTTLE_INTERVAL',  60);   // seconds between attempts once the fail
 //   an hour), and like the other two it throttles rather than locks.
 define('KW_WORK_MAX_PER_HOUR', 60);
 define('KW_WORK_INTERVAL',     60);   // seconds between operations once the work budget is spent
-// 2026-09-08 (second independent review, HIGH): per-client reserve on the sign-in budget. See
-//   login_throttle_wait() for why a budget keyed on the username alone is a denial of service.
-define('LOGIN_BUCKET_RESERVE', 5);    // attempts per hour a single client keeps when the global budget is spent
-// Registrations allowed per hour SITE-WIDE. There is no per-address counter
-// because no client IP is ever recorded (see the privacy notes in README).
-// Accepted trade-off: a sign-up flood can block new registrations for an hour.
+// 2026-12-30: the sign-in reserve belongs to a browser that has signed in to THIS account before, no
+//   longer to a client address - see login_throttle_wait().
+define('LOGIN_DEVICE_RESERVE', 5);    // attempts per hour a known browser keeps when the account's budget is spent
+define('LOGIN_DEVICE_DAYS',    180);  // how long a browser stays known after its last sign-in
 define('REG_MAX_PER_HOUR', 5);
 // OTP_ISSUER — the label your authenticator app shows — comes from the
 // configuration file. See env.php and coldvault.env.example.
@@ -158,7 +156,7 @@ function auth_is_logged_in($con){
     $_SESSION['cv_last']=time();
     return true;
 }
-function auth_login_user($uid,$username,$sver){ auth_session_start();session_regenerate_id(true);$_SESSION['cv_uid']=(int)$uid;$_SESSION['cv_uname']=$username;$_SESSION['cv_sver']=(int)$sver;$_SESSION['cv_last']=time();$_SESSION['cv_started']=time(); }
+function auth_login_user($uid,$username,$sver){ auth_session_start();session_regenerate_id(true);$_SESSION['cv_uid']=(int)$uid;$_SESSION['cv_uname']=$username;$_SESSION['cv_sver']=(int)$sver;$_SESSION['cv_last']=time();$_SESSION['cv_started']=time();device_issue($username,$sver); }   // 2026-12-30: remember this browser
 function auth_logout(){
     auth_session_start();
     $_SESSION=[];
@@ -388,7 +386,7 @@ function reg_release($con){ mysqli_query($con,"DELETE FROM vault_reg_throttle OR
 // The fix does not rely on a rule enforced somewhere else. Every key is now explicitly namespaced,
 //   so nothing a client can type can land in another namespace even if a future change drops the
 //   format check again. The login path validates the format as well (index.php).
-// ⚠️ Five namespaces share this table: "u:" sign-in budget, "b:" per-client sign-in reserve,
+// ⚠️ Five namespaces share this table: "u:" sign-in budget, "b:" known-browser sign-in reserve,
 //   "f:" sign-in failures (drives the CAPTCHA), "kw:" wrong keywords, "w:" keyword work. Keep the
 //   prefixes disjoint, and never key a new budget in this table without one. Only "u:", "b:" and
 //   "f:" embed client-supplied text, and all three are prefixed before it, so nothing typed can
@@ -396,7 +394,7 @@ function reg_release($con){ mysqli_query($con,"DELETE FROM vault_reg_throttle OR
 function login_throttle_key($username){ return 'u:'.strtolower(trim($username)); }
 function kw_throttle_key($uid){ return 'kw:'.(int)$uid; }
 function kw_work_key($uid){ return 'w:'.(int)$uid; }
-function login_bucket_key($username){ return 'b:'.cv_client_bucket().':'.strtolower(trim($username)); }
+function login_device_key($id,$username){ return 'b:'.$id.':'.strtolower(trim($username)); }   // 2026-12-30: was per client address
 
 // ---- the one budget primitive (2026-09-08, second independent review) ----
 // There were two hand-copied versions of this and a third was about to be added. The fail-closed
@@ -430,59 +428,51 @@ function cv_budget_count($con,$key){
     return $row?(int)$row['c']:PHP_INT_MAX;
 }
 
-// ---- coarse client bucket, for denial-of-service isolation ONLY (2026-09-08) ----
-// ⚠️ PRIVACY - read this before touching it. This is NOT an IP record. No address is stored,
-//   logged, or compared anywhere: it is run through HMAC-SHA256 under a key derived from APP_KEY
-//   (which lives OUTSIDE the database) that ROTATES EVERY HOUR, then truncated to 16 bits. About
-//   65,000 IPv4 addresses share each of the 65,536 buckets, so even someone holding both the
-//   database and APP_KEY learns only "one of ~65,000 addresses", and the hourly key means two
-//   hours' buckets cannot be correlated. The rows carrying it self-purge after an hour like every
-//   other row in this table. Keep all three properties - key rotation, truncation, and purging -
-//   if this is ever changed; each one is doing work.
-// REMOTE_ADDR only. Never X-Forwarded-For: the client controls it and could mint a fresh bucket
-//   per request, which is the same reason TRUST_FORWARDED_PROTO defaults to false.
-// APP_KEY is checked because captcha.php loads auth.php WITHOUT config.php, so the constant is
-//   genuinely absent on that path. Degrading to one shared bucket is exactly the old behaviour.
-function cv_client_bucket(){
-    $ip=(string)($_SERVER['REMOTE_ADDR']??'');
-    if($ip===''||!defined('APP_KEY'))return '0000';
-    $k=hash_hmac('sha256','cv-login-bucket|'.floor(time()/3600),APP_KEY,true);
-    return substr(bin2hex(hash_hmac('sha256',$ip,$k,true)),0,4);
+// ---- known browsers (2026-12-30; replaces the client-address bucket) ----
+// A successful sign-in leaves a cookie saying "this browser has signed in to this account". It signs
+//   nobody in: its only effect is a small reserve of attempts in login_throttle_wait().
+// The value is <random id>.<expiry>.<HMAC under APP_KEY>. The MAC covers the username and the
+//   account's secret_version, so it cannot be forged, does not work for any other account, and dies
+//   when the authenticator is re-paired or every other session is signed out. The cookie does not
+//   contain the username, and no client address is read anywhere in the app any more.
+function device_mac($id,$exp,$username,$sver){ return hash_hmac('sha256','cv-device|'.$id.'|'.$exp.'|'.(int)$sver.'|'.strtolower(trim($username)),APP_KEY); }
+function device_issue($username,$sver){
+    if(headers_sent())return;
+    $id=bin2hex(random_bytes(8));$exp=time()+LOGIN_DEVICE_DAYS*86400;
+    setcookie('cvdev',$id.'.'.$exp.'.'.device_mac($id,$exp,$username,$sver),['expires'=>$exp,'path'=>auth_cookie_path(),
+        'secure'=>!(defined('LOCAL_MODE')&&LOCAL_MODE),'httponly'=>true,'samesite'=>'Strict']);
+}
+// The id of a valid cookie for this account row, or '' - always '' for a name that does not exist.
+function device_id($row){
+    $c=$_COOKIE['cvdev']??'';
+    if(!$row||!is_string($c)||!preg_match('/^([0-9a-f]{16})\.([0-9]{10})\.([0-9a-f]{64})$/D',$c,$m)||(int)$m[2]<time())return '';
+    return hash_equals(device_mac($m[1],$m[2],$row['username_lc'],$row['secret_version']),$m[3])?$m[1]:'';
 }
 
 // ---- per-account sign-in throttle (2026-09-07 security review) ----
 // Returns seconds the caller must wait before another code evaluation for this username, or 0.
 // Keyed on the username regardless of whether the account exists, so it leaks no existence.
-// 2026-09-08 (second independent review, HIGH): a budget keyed on the USERNAME ALONE is a denial
-//   of service, and the "never fully locks" note that used to sit here was wrong about why. Once
-//   the hourly budget was spent, every attempt needed LOGIN_THROTTLE_INTERVAL to have elapsed
-//   since the newest row - a clock SHARED by everyone posting that username. An attacker polling
-//   once a minute (60 requests an hour, nothing) kept that clock permanently fresh and won every
-//   race against a human clicking a form, holding a known account shut for good. Making it a hard
-//   hourly lock is no better: the window slides, so they simply re-spend it every hour.
-//   The escape hatch therefore has to be capacity an attacker who knows the username CANNOT
-//   spend, and the only honest candidate is the client itself - hence cv_client_bucket() above,
-//   whose privacy properties are spelled out there. When the global budget is spent we fall
-//   through to this client's own reserve, on its own clock. An attacker in a different bucket
-//   cannot touch it, so a correct code always gets evaluated.
-// Known limits, deliberately accepted: a large botnet gets LOGIN_BUCKET_RESERVE extra attempts
-//   per bucket it occupies, and with enough buckets could blanket the space and deny service
-//   again - but that is thousands of times the effort, and the CAPTCHA (which every attempt needs
-//   once the failure count passes AUTH_CAPTCHA_AFTER) is priced per attempt on top. The sustained
-//   rate for a single-source attacker is unchanged at one per interval; this fix closes the denial
-//   of service, it does not tighten the guessing bound.
-function login_throttle_wait($con,$username){
+// 2026-12-30: the reserve used to belong to the client ADDRESS, so every address an attacker had
+//   brought its own allowance and the limit grew with their proxy pool: 60 guesses an hour from one,
+//   6,000 from a hundred. A 6-digit code does not survive that. Everyone without a valid cookie now
+//   shares ONE clock per account, however many addresses they use.
+// The reserve still has to exist: with a single shared clock, anyone who knows a username could keep
+//   it busy and hold the owner out. A browser that has signed in before has its own clock, which an
+//   outsider cannot touch; a new browser can use a backup code, which skips this budget (index.php).
+function login_throttle_wait($con,$username,$row){
     $lc=login_throttle_key($username); if($lc==='u:')return 0;
     $w=cv_budget_wait($con,$lc,LOGIN_MAX_PER_HOUR,LOGIN_THROTTLE_INTERVAL);
     if($w===0)return 0;
-    return cv_budget_wait($con,login_bucket_key($username),LOGIN_BUCKET_RESERVE,LOGIN_THROTTLE_INTERVAL);
+    $id=device_id($row);
+    return $id===''?$w:cv_budget_wait($con,login_device_key($id,$username),LOGIN_DEVICE_RESERVE,LOGIN_THROTTLE_INTERVAL);
 }
-// Both keys are recorded, so a client cannot spend the global budget without also spending its
-// own reserve - otherwise the reserve would simply be free attempts on top for everyone.
-function login_throttle_record($con,$username){
+// Both keys are recorded, so a known browser cannot spend the account's budget without also spending
+// its own reserve.
+function login_throttle_record($con,$username,$row){
     $lc=login_throttle_key($username); if($lc==='u:')return;
     cv_budget_record($con,$lc);
-    cv_budget_record($con,login_bucket_key($username));
+    $id=device_id($row);
+    if($id!=='')cv_budget_record($con,login_device_key($id,$username));
 }
 
 // ---- durable, existence-INDEPENDENT sign-in failure count (2026-09-08, 2nd review, MEDIUM) ----

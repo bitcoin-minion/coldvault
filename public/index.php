@@ -14,7 +14,7 @@ require __DIR__ . '/auth.php';     // 2026-09-01: TOTP gate (replaces HTTP Basic
 //   Defined HERE rather than in config.php on purpose: most updates replace index.php and
 //   nothing else, so a constant living in config.php would keep reporting the old version
 //   after an update. Bump this whenever a release changes this file.
-define('CV_VERSION', '2026-12-07');   // 2026-12-07: in-browser encryption release
+define('CV_VERSION', '2026-12-30');   // 2026-12-30: sign-in limit, keyword-change wording, invite generator
 
 // 2026-09-06: opaque references for anything identified by an AUTO_INCREMENT row id.
 //   Vault, keyslot, invite and user ids are sequential, so putting one into a form told
@@ -1099,7 +1099,8 @@ function render_help() {
     <p>&bull; Your <b>keyword never leaves your browser.</b> It derives the key there and is then discarded; the server only receives a one-way proof of it, never the keyword itself &mdash; so there is nothing to store or log.<br>
     &bull; Only <b>ciphertext</b> reaches the database; your seed never appears in a database query or log.<br>
     &bull; Your keyword and seed are <b>never sent at all</b> &mdash; only encrypted data and that one-way proof travel, and never in the URL. Even a recording of the connection decrypted years from now (for example by a future quantum computer) would hold nothing a copy of the database does not.<br>
-    &bull; Pages are served <span class="m">no-store</span>, so the browser will not cache them, and fields are wiped when you leave or switch tabs.</p>
+    &bull; Pages are served <span class="m">no-store</span>, so the browser will not cache them, and fields are wiped when you leave or switch tabs.<br>
+    &bull; One small cookie stays after you sign out, for up to 180 days. It only tells Coldvault that this browser has signed in before, so you can still get in if somebody floods your account with wrong codes. It does not contain your name and cannot sign anyone in. Clear it whenever you like.</p>
   </div>
 </details>
 
@@ -1313,9 +1314,14 @@ if (!auth_is_logged_in($con)) {
         //   guesses for this username have been made in the last hour, further guesses are throttled
         //   to one per LOGIN_THROTTLE_INTERVAL. This never fully locks the owner (unlike the removed
         //   five-strike lock), and is applied identically to unknown usernames so it leaks nothing.
-        $wait = login_throttle_wait($con, $u);
-        if ($wait > 0) { render_login('Too many attempts - wait '.$wait.'s, then try again.', $needCap, $u); exit; }
-        login_throttle_record($con, $u);
+        // 2026-12-30: a backup code skips this budget, so a new browser can still get in while somebody
+        //   is spending it. 40 random bits cannot be guessed online, and the human check above still
+        //   applies. Such an entry is checked ONLY as a backup code below, never as a 6-digit one.
+        $code = (string)($_POST['code'] ?? '');
+        $isBackup = (bool)preg_match('/^[0-9A-F]{10}$/D', bc_norm($code));
+        $wait = $isBackup ? 0 : login_throttle_wait($con, $u, $row);
+        if ($wait > 0) { render_login('Too many attempts - wait '.$wait.'s, then try again, or use a backup code.', $needCap, $u); exit; }
+        if (!$isBackup) login_throttle_record($con, $u, $row);
         // 2026-09-03: a lockout is no longer a refusal HERE, because it was a denial of
         //   service: anyone who knew a username could hold that account shut for good with
         //   five wrong codes every five minutes, and the wait message also told an attacker
@@ -1323,10 +1329,10 @@ if (!auth_is_logged_in($con)) {
         //   owner can produce one - and the human check above is what rate-limits guessing.
         //   lock_until still brakes the step-up path in auth.php, which needs an
         //   authenticated session and so cannot be tripped by an outsider.
-        $code = $_POST['code'] ?? ''; $ok = false; $uid = null;
+        $ok = false; $uid = null;
         if ($row) {
             $secret = user_secret($row); $last = ($row['last_step'] !== null) ? (int)$row['last_step'] : -1;
-            $step = ($secret !== false) ? totp_verify($secret, $code, time(), 1) : false;
+            $step = (!$isBackup && $secret !== false) ? totp_verify($secret, $code, time(), 1) : false;
             // user_success() is a compare-and-set on last_step; it returns false when another request
             // already consumed this step, so the loser of a same-code race is a FAILED attempt, not a
             // second session (2026-09-07, follow-up review).
@@ -1622,8 +1628,8 @@ if ($action === 'save_v2') {
     // same wording as the update handler - plain language, no internal names
     $msg = 'Vault updated.'
          . ($__mode === 'body' ? '' : ($__mode === 'rotate'
-            ? ' Keyword changed - the old one no longer opens this vault, even for someone holding an old copy of it.'
-            : ' Keyword changed for you, and everyone else with access keeps theirs. Note: the old keyword still opens this vault for anyone holding an older copy of it. To retire it completely, remove the other people from this vault - that replaces the key - then invite them back.'))
+            ? ' Keyword changed - the old one no longer opens this vault. An older copy of the vault, such as a backup, still opens with the old keyword. If that keyword may have leaked, move the funds to a new wallet.'   // 2026-12-30: used to claim old copies stopped opening too
+            : ' Keyword changed for you, and everyone else with access keeps theirs. Note: anyone holding an older copy of this vault can still use the old keyword to read it, including later edits. To protect later edits, remove the other people from this vault - that replaces the key - then invite them back. If the old keyword may have leaked, move the funds to a new wallet.'))
          . ($__inv > 0 ? ' Your pending invites for this vault were cancelled, because they carried the old key - create new ones if you still need them.' : '')   // 2026-12-07 (pre-push review)
          . ($__clash > 0 ? ' Note: that keyword also opens another of your vaults - if it were ever exposed, both would be.' : '');
     echo json_encode(['ok' => true, 'msg' => $msg]);
@@ -1821,6 +1827,7 @@ if ($action === 'sec_rekey_confirm') {
     // 2026-09-03: keep THIS session alive at the new version. Without this line, pairing a
     //   new authenticator would sign you out of the device you just paired it on.
     $_SESSION['cv_sver'] = (int)$__nv;
+    device_issue(auth_uname(), $__nv);   // 2026-12-30: the old cookie died with the old version
     unset($_SESSION['cv_sec_secret']);
     render_security($con, $__uid, null, 'New authenticator paired. Your old device no longer works, and every other signed-in session has been ended — generate fresh backup codes below.'); exit;
 }
@@ -1833,6 +1840,7 @@ if ($action === 'sec_signout_others') {
     $__nv = user_bump_secret_version($con, $__uid);
     if ($__nv === false) { render_security($con, $__uid, 'Could not do that — nothing changed.'); exit; }
     $_SESSION['cv_sver'] = (int)$__nv;
+    device_issue(auth_uname(), $__nv);   // 2026-12-30: the old cookie died with the old version
     render_security($con, $__uid, null, 'Every other signed-in session has been ended. This one is still open.'); exit;
 }
 if ($action === 'sec_backup') {
@@ -2183,7 +2191,8 @@ function render_redeem($err = null, $msg = null, $code = '') {
       . 'function rShow(){var v=document.getElementById("rk").value,s=document.getElementById("rstrength"),b=cvEntropy(v),ok=b>=MIN;'
       . 's.innerHTML=v.length?("strength &mdash; <span style=\"color:"+(ok?"var(--accent)":"var(--danger)")+"\">~"+b+" bits</span> &middot; "+(ok?"accepted":"too weak, needs ~"+MIN)):"strength &mdash; enter a keyword";}'
       . 'document.getElementById("rk").addEventListener("input",rShow);'
-      . 'function rGen(){var W=window.CV_WORDS,kw;if(W&&W.length){var r=new Uint32Array(7),o=[];crypto.getRandomValues(r);for(var i=0;i<7;i++)o.push(W[r[i]%W.length]);kw=o.join("-");}else{var c="abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789",r2=new Uint32Array(24);crypto.getRandomValues(r2);kw=[].map.call(r2,function(x){return c[x%c.length];}).join("");}'
+      // 2026-12-30: seven DIFFERENT words, like cvDice() - a repeat could score under the app's own floor.
+      . 'function rGen(){var W=window.CV_WORDS,kw;if(W&&W.length){var o=[],r=new Uint32Array(1);while(o.length<7){crypto.getRandomValues(r);var w=W[r[0]%W.length];if(o.indexOf(w)<0)o.push(w);}kw=o.join("-");}else{var c="abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789",r2=new Uint32Array(24);crypto.getRandomValues(r2);kw=[].map.call(r2,function(x){return c[x%c.length];}).join("");}'
       . 'var sy="!@#$%^&*?_+=",rr=new Uint32Array(2);crypto.getRandomValues(rr);kw=kw+"-"+(10+rr[0]%90)+sy[rr[1]%sy.length];'
       . 'var a=document.getElementById("rk"),b=document.getElementById("rk2");a.type="text";a.value=kw;b.type="text";b.value=kw;document.getElementById("rgennote").style.display="block";rShow();}'
       . '</script>'

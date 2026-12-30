@@ -213,7 +213,7 @@ CREATE TABLE IF NOT EXISTS `vault_reg_throttle` (
 -- One row per event. FIVE namespaces share username_lc, and they must stay disjoint:
 --
 --   u:<name>            sign-in budget - LOGIN_MAX_PER_HOUR code evaluations per hour
---   b:<bucket>:<name>   per-client reserve, honoured when the u: budget is spent
+--   b:<id>:<name>       known-browser reserve, honoured when the u: budget is spent
 --   f:<name>            sign-in FAILURES; drives the CAPTCHA (AUTH_CAPTCHA_AFTER)
 --   kw:<uid>            wrong keywords - the keyword-guessing brake
 --   w:<uid>             keyword WORK, charged whatever the outcome - the cost brake
@@ -231,10 +231,8 @@ CREATE TABLE IF NOT EXISTS `vault_reg_throttle` (
 -- hard hourly lock is no better: the window slides, so it is simply re-spent each hour.
 -- The b: namespace is the fix - capacity an attacker who knows the username cannot spend.
 --
--- NO CLIENT IP IS STORED. <bucket> is 16 bits of HMAC over the address under a key that
--- rotates every hour and is derived from APP_KEY (which lives outside the database), so
--- roughly 65,000 addresses share each value and two hours' buckets cannot be correlated.
--- Key rotation, truncation and the hourly purge are all load-bearing; see auth.php.
+-- NO CLIENT ADDRESS IS READ OR STORED (2026-12-30). <id> is the random id from the cookie of a
+-- browser that has signed in to this account before; see device_id() in auth.php.
 --
 -- The f: namespace exists because the CAPTCHA trigger used to read vault_users.fail_count,
 -- which only exists for accounts that DO exist - so the trigger enumerated accounts. These
@@ -246,6 +244,6 @@ CREATE TABLE IF NOT EXISTS `vault_login_throttle` (
   KEY `k_lc_ts` (`username_lc`,`ts`),
   KEY `k_ts` (`ts`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-  COMMENT = 'Rate-limit state. Five namespaces share username_lc, all self-purging after 1 hour: "u:<name>" sign-in budget; "b:<bucket>:<name>" per-client reserve, because a budget keyed on a username alone is a denial of service - anyone knowing the name can keep its clock fresh; "f:<name>" sign-in failures, which drive the CAPTCHA and are recorded whether or not the account exists, so the trigger cannot enumerate accounts; "kw:<uid>" wrong keywords; "w:<uid>" keyword work, charged whatever the outcome, because the expensive requests are the ones that succeed. NO CLIENT IP IS STORED: <bucket> is 16 bits of HMAC over the address under an hourly-rotating key derived from APP_KEY, so ~65k addresses share each value and two hours cannot be correlated. Keep the prefixes disjoint. See auth.php.';
+  COMMENT = 'Rate-limit state. Five namespaces share username_lc, all self-purging after 1 hour: "u:<name>" sign-in budget; "b:<id>:<name>" known-browser reserve, because a budget keyed on a username alone is a denial of service - anyone knowing the name can keep its clock fresh; "f:<name>" sign-in failures, which drive the CAPTCHA and are recorded whether or not the account exists, so the trigger cannot enumerate accounts; "kw:<uid>" wrong keywords; "w:<uid>" keyword work, charged whatever the outcome, because the expensive requests are the ones that succeed. NO CLIENT ADDRESS IS READ OR STORED: <id> is a random id from the cookie of a browser that has signed in before. Keep the prefixes disjoint. See auth.php.';
 
 SET FOREIGN_KEY_CHECKS = 1;
